@@ -1,0 +1,42 @@
+# Build output and WPF temporary projects
+**/[Bb]in/
+**/[Oo]bj/
+*_wpftmp.csproj
+*.pdb
+*.cache
+artifacts/
+publish/
+TestResults/
+
+# Local IDE state
+.vs/
+.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Per-user viewer state and generated test files
+data/
+cache-data/
+Thumbnails/
+DecodeScratch/
+settings.json
+favorites.json
+error.log
+*.log
+
+# Secrets and local credentials
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.pem
+*.key
+
+# Distributable binaries belong in GitHub Releases
+*.exe
+*.dll
+*.zip
+*.nupkg
