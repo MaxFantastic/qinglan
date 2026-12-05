@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="清览 Qinglan — 面向 Windows 11 x64 的轻盈高速本地图片查看器">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14161B"/>
+      <stop offset="55%" stop-color="#1B202A"/>
+      <stop offset="100%" stop-color="#1E2838"/>
+    </linearGradient>
+    <radialGradient id="glowBlue" cx="0.82" cy="0.22" r="0.55">
+      <stop offset="0%" stop-color="#007AFF" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#007AFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowCyan" cx="0.14" cy="0.86" r="0.45">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="iconTile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1B8EFF"/>
+      <stop offset="100%" stop-color="#0066D6"/>
+    </linearGradient>
+    <clipPath id="cardClip">
+      <rect width="1200" height="300" rx="20"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <rect width="1200" height="300" fill="url(#bg)"/>
+    <rect width="1200" height="300" fill="url(#glowBlue)"/>
+    <rect width="1200" height="300" fill="url(#glowCyan)"/>
+
+    <!-- Subtle right-side masonry card motif -->
+    <g opacity="0.22" stroke="#64748B" stroke-width="1">
+      <rect x="820" y="34" width="102" height="134" rx="12" fill="#242936"/>
+      <rect x="934" y="34" width="102" height="86" rx="12" fill="#242936"/>
+      <rect x="1048" y="34" width="102" height="114" rx="12" fill="#242936"/>
+      <rect x="820" y="180" width="102" height="92" rx="12" fill="#242936"/>
+      <rect x="934" y="132" width="102" height="140" rx="12" fill="#242936"/>
+      <rect x="1048" y="160" width="102" height="112" rx="12" fill="#242936"/>
+    </g>
+
+    <!-- Highlighted tile accent -->
+    <g opacity="0.55">
+      <rect x="934" y="132" width="102" height="140" rx="12" fill="#0F172A" stroke="#469FFF" stroke-width="1.8"/>
+      <circle cx="1014" cy="152" r="8" fill="#1E293B"/>
+      <path d="M1014,156 C1012.8,154.8 1009.5,152.5 1009.5,150.2 C1009.5,148.2 1012.5,148.2 1014,150 C1015.5,148.2 1018.5,148.2 1018.5,150.2 C1018.5,152.5 1015.2,154.8 1014,156 Z" fill="#FF708B"/>
+    </g>
+
+    <!-- App Icon Tile using Qinglan's exact IconPhoto geometry -->
+    <g transform="translate(68, 66)">
+      <rect width="74" height="74" rx="20" fill="url(#iconTile)"/>
+      <rect x="0.75" y="0.75" width="72.5" height="72.5" rx="19.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.5"/>
+      <g transform="translate(15, 15) scale(1.833)">
+        <path d="M3,4 L21,4 21,20 3,20 Z M3,16 L9,10 15,16 18,13 21,16 M16,8 A1.5,1.5 0 1 0 19,8 A1.5,1.5 0 1 0 16,8"
+              fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+      </g>
+    </g>
+
+    <!-- Title & Subtitle -->
+    <text x="164" y="102" fill="#F8FAFC" font-family="Microsoft YaHei UI, Segoe UI, PingFang SC, sans-serif" font-size="38" font-weight="700" letter-spacing="0.5">清览 · Qinglan</text>
+    <text x="166" y="136" fill="#94A3B8" font-family="Microsoft YaHei UI, Segoe UI, PingFang SC, sans-serif" font-size="16">留一点时间，看照片 — 面向 Windows 11 x64 的轻盈高速本地图片查看器</text>
+
+    <!-- Feature highlight line -->
+    <text x="68" y="190" fill="#CBD5E1" font-family="Microsoft YaHei UI, Segoe UI, PingFang SC, sans-serif" font-size="14.5">
+      原比例瀑布流 · 极速 38 ms 4K 解码 · GIF/WebP 动图 · ZIP/CBZ 图包 · EXIF 信息 · 23 种格式关联
+    </text>
+
+    <!-- Refined Pill Tags -->
+    <g transform="translate(68, 218)" font-family="Microsoft YaHei UI, Segoe UI, PingFang SC, sans-serif" font-size="12.5" font-weight="600">
+      <rect x="0" y="0" width="84" height="32" rx="16" fill="#007AFF" fill-opacity="0.24" stroke="#469FFF" stroke-opacity="0.65"/>
+      <text x="42" y="20.5" fill="#7CC0FF" text-anchor="middle">v0.7.0</text>
+
+      <rect x="96" y="0" width="136" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.14"/>
+      <text x="164" y="20.5" fill="#E2E8F0" text-anchor="middle">Windows 11 x64</text>
+
+      <rect x="244" y="0" width="120" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.14"/>
+      <text x="304" y="20.5" fill="#E2E8F0" text-anchor="middle">.NET 10 WPF</text>
+
+      <rect x="376" y="0" width="136" height="32" rx="16" fill="#10B981" fill-opacity="0.16" stroke="#34D399" stroke-opacity="0.45"/>
+      <text x="444" y="20.5" fill="#6EE7B7" text-anchor="middle">38 ms 4K 解码</text>
+
+      <rect x="524" y="0" width="144" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.14"/>
+      <text x="596" y="20.5" fill="#E2E8F0" text-anchor="middle">221 项自测通过</text>
+    </g>
+
+    <!-- Outer crisp border -->
+    <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="19.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/>
+  </g>
+</svg>
