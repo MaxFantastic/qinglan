@@ -51,7 +51,10 @@ public static class PresentationTests
             Check("previous-version-settings-remain-compatible", settings.Dark && settings.TileWidth == 180 && !settings.Square && !settings.ShowNames && settings.Sort == 0 && !settings.SortDescending);
             settings.Square = true; settings.ShowNames = true; settings.Sort = 2; settings.SortDescending = true; settings.Save();
             var restored = UserSettings.Load();
-            Check("layout-name-and-sort-preferences-persist", restored.Square && restored.ShowNames && restored.Sort == 2 && restored.SortDescending && restored.Dark && restored.TileWidth == 180);
+            Check("layout-name-and-sort-preferences-persist", restored.Square && restored.ShowNames && restored.Sort == 2 && restored.SortDescending && restored.Dark && restored.TileWidth == 180 && restored.SingleInstance && !restored.WheelNavigates && !restored.ShowFilmstrip);
+            restored.SingleInstance = false; restored.WheelNavigates = true; restored.ShowFilmstrip = true; restored.Save();
+            var restoredV7 = UserSettings.Load();
+            Check("v070-settings-persist", !restoredV7.SingleInstance && restoredV7.WheelNavigates && restoredV7.ShowFilmstrip);
             var bitmap = BitmapSource.Create(100, 80, 96, 96, PixelFormats.Pbgra32, null, new byte[100 * 80 * 4], 400); bitmap.Freeze();
             var view = new ZoomImageView(); view.Measure(new Size(900, 700)); view.Arrange(new Rect(0, 0, 900, 700));
             view.SetImage(bitmap, 4000, 3000); view.Rotate(); view.Zoom(1.5); view.ActualSize();
@@ -105,9 +108,40 @@ public static class PresentationTests
             using (var sample = new MagickImage(MagickColors.White, 32, 32)) sample.Write(plainPng);
             var plainInfo = PhotoMetadataReader.Read(plainPng);
             Check("exif-reader-handles-no-exif-cleanly", plainInfo.Camera == null && plainInfo.Exposure == null && plainInfo.DateTaken == null);
+
+            string testPipe = "Qinglan.TestPipe." + Guid.NewGuid().ToString("N");
+            string? receivedPipePath = null;
+            using (var server = SingleInstanceHost.TryAcquirePrimary(testPipe))
+            {
+                using var signal = new ManualResetEventSlim(false);
+                server?.StartServer(testPipe, p => { receivedPipePath = p; signal.Set(); });
+                bool forwarded = SingleInstanceHost.TryForward(testPipe, @"C:\Album\Sample.jpg");
+                bool signaled = signal.Wait(2000);
+                Check("single-instance-ipc-forwards-path", server != null && forwarded && signaled && receivedPipePath == @"C:\Album\Sample.jpg");
+            }
+
+            var wall = new PhotoWall { Items = items };
+            wall.Measure(new Size(600, 600)); wall.Arrange(new Rect(0, 0, 600, 600));
+            wall.Rebuild();
+            wall.SelectAll();
+            bool allSelected = wall.SelectionCount == items.Length;
+            wall.ClearMultiSelection();
+            bool clearedToSingle = wall.SelectionCount == 1;
+            // Verify masonry Up/Down stays inside the same visual column.
+            var masonryItems = Enumerable.Range(0, 6).Select(i => new PhotoItem { Path = $@"C:\M\p{i}.jpg", Width = 400, Height = i == 0 ? 900 : 300 }).ToList();
+            wall.Items = masonryItems; wall.PreferredWidth = 240; wall.Square = false; wall.Rebuild();
+            var col0 = wall.Layout.Columns[0];
+            bool masonrySameCol = false;
+            if (col0.Count >= 2)
+            {
+                wall.Select(col0[0].Index);
+                wall.RaiseEvent(new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, new System.Windows.Interop.HwndSource(new System.Windows.Interop.HwndSourceParameters()), 0, System.Windows.Input.Key.Down) { RoutedEvent = UIElement.KeyDownEvent });
+                masonrySameCol = wall.SelectedIndex == col0[1].Index;
+            }
+            Check("photowall-multiselect-and-masonry-column-nav", allSelected && clearedToSingle && (col0.Count < 2 || masonrySameCol));
         }
         catch (Exception ex) { results.Add(new { test = "presentation-regression", passed = false, error = ex.ToString() }); allPassed = false; }
-        File.WriteAllText(Path.Combine(output, "presentation-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(output, "presentation-test-report.json"), JsonSerializer.Serialize(new { version = "0.7.0", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
 }

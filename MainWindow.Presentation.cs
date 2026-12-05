@@ -8,12 +8,16 @@ namespace Qinglan;
 
 public partial class MainWindow
 {
-    private bool _sortDescending;
+    private bool _sortDescending, _showFilmstrip;
     private void InitializePresentation()
     {
         Wall.Square = _settings.Square; NamesBox.IsChecked = _settings.ShowNames;
         SortBox.SelectedIndex = Math.Clamp(_settings.Sort, 0, 2); _sortDescending = _settings.SortDescending;
         ZoomView.Backdrop = (CanvasBackdrop)Math.Clamp(_settings.PreviewBackdrop, 0, 3);
+        ZoomView.WheelNavigates = _settings.WheelNavigates;
+        _showFilmstrip = _settings.ShowFilmstrip;
+        ApplyFilmstripState();
+        UpdatePinButton();
         UpdateSortDirection(); UpdateFilterCaption(); UpdateBackdropButton();
     }
     private void UpdateSortDirection()
@@ -136,6 +140,48 @@ public partial class MainWindow
     private void ActualSize_Click(object sender, RoutedEventArgs e) => ZoomView.ActualSize();
     private void RotateLeft_Click(object sender, RoutedEventArgs e) => ZoomView.RotateCounterClockwise();
     private void Backdrop_Click(object sender, RoutedEventArgs e) => CycleBackdrop();
+    private void Pin_Click(object sender, RoutedEventArgs e) { ToggleTopmost(); ZoomView.Focus(); }
+    private void Filmstrip_Click(object sender, RoutedEventArgs e) { ToggleFilmstrip(); ZoomView.Focus(); }
+    private void ToggleTopmost()
+    {
+        Topmost = !Topmost;
+        UpdatePinButton();
+        ShowToast(Topmost ? "窗口已置顶" : "已取消窗口置顶");
+    }
+    private void UpdatePinButton()
+    {
+        if (PinButton == null) return;
+        PinButton.Background = Topmost ? new SolidColorBrush(Color.FromRgb(56, 65, 82)) : Brushes.Transparent;
+        PinButton.ToolTip = Topmost ? "取消窗口置顶 · T" : "窗口置顶 · T";
+    }
+    private void ToggleFilmstrip()
+    {
+        _showFilmstrip = !_showFilmstrip;
+        ApplyFilmstripState();
+        if (_showFilmstrip && Preview.Visibility == Visibility.Visible)
+        {
+            Filmstrip.Items = _visible;
+            Filmstrip.SelectedIndex = _clipboardImage == null ? _previewIndex : -1;
+            RequestFilmstripThumbnails(Filmstrip.GetVisibleWindow());
+        }
+    }
+    private void ApplyFilmstripState()
+    {
+        if (FilmstripHost == null || FilmstripButton == null) return;
+        FilmstripHost.Visibility = _showFilmstrip ? Visibility.Visible : Visibility.Collapsed;
+        FilmstripButton.Background = _showFilmstrip ? new SolidColorBrush(Color.FromRgb(56, 65, 82)) : Brushes.Transparent;
+    }
+    private void ToggleWheelMode()
+    {
+        ZoomView.WheelNavigates = !ZoomView.WheelNavigates;
+        ShowToast(ZoomView.WheelNavigates ? "滚轮切图（按住 Ctrl 滚轮缩放）" : "滚轮缩放");
+    }
+    private void ToggleSingleInstance()
+    {
+        _settings.SingleInstance = !_settings.SingleInstance;
+        _settings.Save();
+        ShowToast(_settings.SingleInstance ? "已开启单窗口复用（新双击打开将在当前窗口切换）" : "已关闭单窗口复用（每次打开新建窗口）");
+    }
     private void CycleBackdrop()
     {
         ZoomView.Backdrop = (CanvasBackdrop)(((int)ZoomView.Backdrop + 1) % 4);
@@ -184,6 +230,8 @@ public partial class MainWindow
         if (e.Key == Key.I) { ToggleInfoPanel(); return true; }
         if (e.Key == Key.R) { ZoomView.Rotate(); return true; }
         if (e.Key == Key.B) { CycleBackdrop(); return true; }
+        if (e.Key == Key.T) { ToggleTopmost(); return true; }
+        if (e.Key == Key.G) { ToggleFilmstrip(); return true; }
         if (e.Key is Key.OemPlus or Key.Add) { ZoomView.Zoom(1.25); return true; }
         if (e.Key is Key.OemMinus or Key.Subtract) { ZoomView.Zoom(.8); return true; }
         return false;

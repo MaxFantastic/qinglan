@@ -18,12 +18,18 @@ public partial class MainWindow
     private bool _favoritesView, _isLoading, _fileOperationBusy;
     private string _scanNotes = "";
     private System.Windows.Media.Imaging.BitmapSource? _clipboardImage;
+    private ArchiveSession? _archiveSession;
+    private FileSystemWatcher? _folderWatcher;
+    private string? _watchedFolder;
+    private bool _watchedRecursive;
+    private readonly DispatcherTimer _watcherDebounceTimer = new() { Interval = TimeSpan.FromMilliseconds(650) };
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(4) };
     private void InitializeLibraryFeatures()
     {
         RecursiveBox.IsChecked = _settings.IncludeSubfolders;
         if (_settings.IncludeSubfolders) FilterPanel.Visibility = Visibility.Visible;
         _toastTimer.Tick += (_, _) => { _toastTimer.Stop(); Toast.Visibility = Visibility.Collapsed; };
+        _watcherDebounceTimer.Tick += async (_, _) => { _watcherDebounceTimer.Stop(); await SyncWatchedFolderAsync(); };
         Closing += (_, e) => { if (_fileOperationBusy) { e.Cancel = true; ShowToast("正在完成文件操作，请稍候再关闭。"); } };
         if (_favorites.LoadWarning != null) Loaded += (_, _) => ShowToast(_favorites.LoadWarning);
         UpdateLibraryNavigation();
@@ -45,20 +51,21 @@ public partial class MainWindow
     {
         if (FavoritesButton == null) return;
         FavoritesCount.Text = _favorites.Count.ToString("N0");
-        PhotosButton.Background = _favoritesView ? Brushes.Transparent : (Brush)Resources["SelectionBrush"];
+        bool archive = _archiveSession != null;
+        PhotosButton.Background = (_favoritesView || archive) ? Brushes.Transparent : (Brush)Resources["SelectionBrush"];
         FavoritesButton.Background = _favoritesView ? (Brush)Resources["SelectionBrush"] : Brushes.Transparent;
-        PhotosButton.Foreground = (Brush)Resources[_favoritesView ? "InkBrush" : "BlueBrush"];
+        PhotosButton.Foreground = (Brush)Resources[(_favoritesView || archive) ? "InkBrush" : "BlueBrush"];
         FavoritesButton.Foreground = (Brush)Resources[_favoritesView ? "BlueBrush" : "InkBrush"];
-        RecursiveBox.IsEnabled = !_favoritesView && !_isLoading;
+        RecursiveBox.IsEnabled = !_favoritesView && !archive && !_isLoading;
         UpdateFilterCaption();
     }
     private void UpdateFavoriteButton(PhotoItem item)
     {
-        bool saved = _favorites.Contains(item.Path); item.IsFavorite = saved;
+        bool saved = _archiveSession == null && _favorites.Contains(item.Path); item.IsFavorite = saved;
         FavoriteLabel.Text = saved ? "已收藏" : "收藏";
         FavoriteButton.Foreground = saved ? new SolidColorBrush(Color.FromRgb(255, 112, 139)) : Brushes.White;
         FavoriteGlyph.Fill = saved ? FavoriteButton.Foreground : Brushes.Transparent;
-        FavoriteButton.IsEnabled = !_fileOperationBusy && _favorites.LoadWarning == null;
+        FavoriteButton.IsEnabled = _archiveSession == null && !_fileOperationBusy && _favorites.LoadWarning == null;
     }
     private void UpdateStatus()
     {
@@ -81,6 +88,8 @@ public partial class MainWindow
         int priorIndex = preserve ? (reopen ? _previewIndex : Wall.SelectedIndex) : -1;
         double offset = preserve ? (reopen ? _returnOffset : Scroller.VerticalOffset) : 0;
         BackToGallery(); _neighborCts.Cancel();
+        StopFolderWatcher();
+        _archiveSession?.Dispose(); _archiveSession = null;
         _folderCts.Cancel(); _folderCts = new(); _thumbCts.Cancel(); _thumbCts = new(); _pending.Clear();
         int version = ++_folderVersion; var token = _folderCts.Token;
         var favoritePaths = favorites ? _favorites.Snapshot() : [];
@@ -121,6 +130,7 @@ public partial class MainWindow
             int selected = selectedPath == null ? -1 : _visible.FindIndex(p => p.Path.Equals(selectedPath, StringComparison.OrdinalIgnoreCase));
             if (selected < 0 && priorIndex >= 0 && _visible.Count > 0) selected = Math.Min(priorIndex, _visible.Count - 1);
             Wall.Select(selected);
+            if (!favorites && _folder != null) StartFolderWatcher(_folder, recursive);
         }
         catch (OperationCanceledException) { if (!_closed && version == _folderVersion) ShowToast("已停止扫描，保留原来的浏览内容。"); }
         catch (Exception ex)
@@ -132,9 +142,162 @@ public partial class MainWindow
         }
         if (!_closed && committed && version == _folderVersion && reopen && Wall.SelectedIndex >= 0) await OpenPreviewAsync(Wall.SelectedIndex);
     }
+    private async Task OpenArchiveAsync(string archivePath)
+    {
+        if (_closed || _fileOperationBusy) return;
+        archivePath = Path.GetFullPath(archivePath);
+        BackToGallery(); _neighborCts.Cancel();
+        StopFolderWatcher();
+        _archiveSession?.Dispose(); _archiveSession = null;
+        _folderCts.Cancel(); _folderCts = new(); _thumbCts.Cancel(); _thumbCts = new(); _pending.Clear();
+        int version = ++_folderVersion; var token = _folderCts.Token;
+        SetLoading(true); StatusText.Text = "正在打开图包…";
+        try
+        {
+            var session = await Task.Run(() => ArchiveLibrary.Open(archivePath, token), token);
+            if (_closed || version != _folderVersion) { session.Dispose(); return; }
+            _archiveSession = session;
+            _favoritesView = false;
+            Wall.Images.Clear();
+            _all = session.Items;
+            Heading.Text = Path.GetFileName(archivePath);
+            _scanNotes = " · 图包预览" + (session.SkippedCount > 0 ? $" · 跳过 {session.SkippedCount} 项" : "");
+            FolderText.Text = $"{_all.Count:N0} 项 · 图包 · {archivePath}";
+            FolderText.ToolTip = archivePath;
+            Title = $"{Heading.Text} · 清览";
+            UpdateLibraryNavigation();
+            ApplyFilter(resetScroll: true);
+            if (_visible.Count > 0) Wall.Select(0);
+            if (session.TruncatedByBudget) ShowToast($"图包较大，已按 512 MiB 预算载入前 {session.Items.Count} 张图片。");
+        }
+        catch (OperationCanceledException) { if (!_closed && version == _folderVersion) ShowToast("已停止打开图包"); }
+        catch (Exception ex)
+        { if (!_closed && version == _folderVersion) MessageBox.Show(this, "无法打开图包。\n\n" + ex.Message, "清览", MessageBoxButton.OK, MessageBoxImage.Information); }
+        finally
+        {
+            if (!_closed && version == _folderVersion)
+            { SetLoading(false); UpdateLibraryNavigation(); UpdateStatus(); RequestThumbnails(); }
+        }
+    }
+    private void StartFolderWatcher(string folder, bool recursive)
+    {
+        StopFolderWatcher();
+        try
+        {
+            if (!Directory.Exists(folder)) return;
+            _watchedFolder = folder;
+            _watchedRecursive = recursive;
+            var watcher = new FileSystemWatcher(folder)
+            {
+                IncludeSubdirectories = recursive,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite | NotifyFilters.DirectoryName,
+                InternalBufferSize = 32 * 1024
+            };
+            watcher.Created += OnWatcherEvent;
+            watcher.Deleted += OnWatcherEvent;
+            watcher.Renamed += OnWatcherRenamed;
+            watcher.Changed += OnWatcherEvent;
+            watcher.EnableRaisingEvents = true;
+            _folderWatcher = watcher;
+        }
+        catch { }
+    }
+    private void StopFolderWatcher()
+    {
+        _watcherDebounceTimer.Stop();
+        _watchedFolder = null;
+        if (_folderWatcher != null)
+        {
+            _folderWatcher.EnableRaisingEvents = false;
+            _folderWatcher.Dispose();
+            _folderWatcher = null;
+        }
+    }
+    private void OnWatcherEvent(object sender, FileSystemEventArgs e) => ScheduleWatcherSync(e.FullPath);
+    private void OnWatcherRenamed(object sender, RenamedEventArgs e) => ScheduleWatcherSync(e.FullPath);
+    private void ScheduleWatcherSync(string? path)
+    {
+        if (_closed || _fileOperationBusy || _isLoading || _favoritesView || _archiveSession != null) return;
+        if (!string.IsNullOrEmpty(path))
+        {
+            string name = Path.GetFileName(path);
+            if (name.StartsWith(".qinglan-", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_closed || _fileOperationBusy || _isLoading || _favoritesView || _archiveSession != null) return;
+            _watcherDebounceTimer.Stop();
+            _watcherDebounceTimer.Start();
+        });
+    }
+    private async Task SyncWatchedFolderAsync()
+    {
+        if (_closed || _fileOperationBusy || _isLoading || _favoritesView || _archiveSession != null || _watchedFolder == null) return;
+        if (!Directory.Exists(_watchedFolder)) { await ReloadLibraryAsync(); return; }
+        if (Preview.Visibility != Visibility.Visible)
+        {
+            await ReloadLibraryAsync();
+            return;
+        }
+        if (_clipboardImage != null) return;
+        string folder = _watchedFolder;
+        bool recursive = _watchedRecursive;
+        int version = _folderVersion;
+        string? currentPath = CurrentPhoto?.Path;
+        try
+        {
+            var result = await Task.Run(() => LibraryScanner.Scan(folder, recursive));
+            if (_closed || version != _folderVersion || _favoritesView || _archiveSession != null || _fileOperationBusy) return;
+            var old = _all.ToDictionary(p => p.Path, StringComparer.OrdinalIgnoreCase);
+            bool currentModified = false;
+            foreach (var item in result.Items)
+            {
+                item.IsFavorite = _favorites.Contains(item.Path);
+                if (old.TryGetValue(item.Path, out var previous))
+                {
+                    if (item.Length == previous.Length && item.Modified == previous.Modified)
+                    { item.Width = previous.Width; item.Height = previous.Height; item.Error = previous.Error; }
+                    else
+                    {
+                        Wall.Images.Remove(item.Path);
+                        _previews.Remove(item);
+                        if (currentPath != null && item.Path.Equals(currentPath, StringComparison.OrdinalIgnoreCase))
+                            currentModified = true;
+                    }
+                }
+            }
+            _all = result.Items;
+            _visible = GalleryPresentation.Query(_all, SearchBox.Text, SortBox.SelectedIndex, _sortDescending, FormatBox.SelectedIndex);
+            Wall.Items = _visible;
+            FolderText.Text = $"{_all.Count:N0} 项 · {_folder}";
+            Filmstrip.Items = _visible;
+            if (currentPath == null) return;
+            int idx = _visible.FindIndex(p => p.Path.Equals(currentPath, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+            {
+                if (_visible.Count == 0) { BackToGallery(); return; }
+                int next = GalleryPresentation.NextIndexAfterRemoval(_previewIndex, _visible.Count);
+                _previewIndex = -1;
+                await OpenPreviewAsync(next, false);
+                return;
+            }
+            _previewIndex = idx;
+            PreviewCount.Text = $"{idx + 1} / {_visible.Count}";
+            Filmstrip.SelectedIndex = idx;
+            Wall.Select(idx);
+            UpdateStatus();
+            if (currentModified)
+            {
+                _previewIndex = -1;
+                await OpenPreviewAsync(idx, false);
+            }
+        }
+        catch { }
+    }
     private Task ReloadLibraryAsync(string? selectedPath = null)
     {
-        if (_fileOperationBusy || (_folder == null && !_favoritesView)) return Task.CompletedTask;
+        if (_fileOperationBusy || _archiveSession != null || (_folder == null && !_favoritesView)) return Task.CompletedTask;
         return LoadLibraryAsync(_folder, _favoritesView, true, selectedPath);
     }
     private async void Recursive_Changed(object sender, RoutedEventArgs e)
@@ -153,6 +316,7 @@ public partial class MainWindow
     private async Task ToggleFavoriteAsync(PhotoItem? item)
     {
         if (item == null || _fileOperationBusy || _isLoading) return;
+        if (_archiveSession != null) { ShowToast("图包中的临时图片不支持收藏，可先复制到本地文件夹。"); return; }
         try
         {
             bool added = _favorites.Toggle(item.Path); item.IsFavorite = added;
@@ -191,20 +355,194 @@ public partial class MainWindow
             var entry = new MenuItem { Header = name, InputGestureText = shortcut, Background = menu.Background, Foreground = menu.Foreground };
             entry.Click += (_, _) => action(); menu.Items.Add(entry);
         }
+        void AddToggle(string name, bool isChecked, Action action)
+        {
+            var entry = new MenuItem { Header = name, IsCheckable = true, IsChecked = isChecked, Background = menu.Background, Foreground = menu.Foreground };
+            entry.Click += (_, _) => action(); menu.Items.Add(entry);
+        }
+
+        var batch = Preview.Visibility != Visibility.Visible && Wall.SelectionCount > 1 ? SelectedPhotos() : [];
+        if (batch.Length > 1)
+        {
+            Add($"打开当前照片（已选 {batch.Length} 张）", "Enter", () => _ = OpenPreviewAsync(_visible.IndexOf(item), true));
+            if (_archiveSession == null) Add($"批量收藏 / 取消收藏（{batch.Length} 张）", "", () => _ = BatchFavoriteAsync(batch));
+            menu.Items.Add(new Separator());
+            Add($"复制到文件夹（{batch.Length} 张）…", "", () => _ = BatchTransferAsync(batch, false));
+            if (_archiveSession == null) Add($"移动到文件夹（{batch.Length} 张）…", "", () => _ = BatchTransferAsync(batch, true));
+            Add($"复制图片文件（{batch.Length} 张）", "Ctrl+C", () => CopyPhotos(batch));
+            if (_archiveSession == null)
+            {
+                menu.Items.Add(new Separator());
+                Add($"移到回收站（{batch.Length} 张）…", "Delete", () => _ = BatchRecycleAsync(batch));
+            }
+            menu.Items.Add(new Separator());
+            Add("取消多选", "Esc", () => Wall.ClearMultiSelection());
+            menu.IsOpen = true;
+            return;
+        }
+
         Add("查看大图", "Enter", () => _ = OpenPreviewAsync(_visible.IndexOf(item), true));
-        Add(_favorites.Contains(item.Path) ? "取消收藏" : "收藏图片", "F", () => _ = ToggleFavoriteAsync(item));
+        if (_archiveSession == null) Add(_favorites.Contains(item.Path) ? "取消收藏" : "收藏图片", "F", () => _ = ToggleFavoriteAsync(item));
         menu.Items.Add(new Separator());
-        Add("重命名…", "F2", () => _ = RenamePhotoAsync(item));
+        if (_archiveSession == null) Add("重命名…", "F2", () => _ = RenamePhotoAsync(item));
+        Add("另存为 / 转换格式…", "Ctrl+Shift+S", () => _ = ExportPhotoAsync(item));
         Add("复制到文件夹…", "", () => _ = TransferPhotoAsync(item, false));
-        Add("移动到文件夹…", "", () => _ = TransferPhotoAsync(item, true));
+        if (_archiveSession == null) Add("移动到文件夹…", "", () => _ = TransferPhotoAsync(item, true));
         Add("复制图片文件", "Ctrl+C", () => CopyPhoto(item, false));
         Add("复制图像画面", "Ctrl+Alt+C", () => _ = CopyPhotoImageAsync(item));
-        Add("复制完整路径", "Ctrl+Shift+C", () => CopyPhoto(item, true));
-        Add("在资源管理器中显示", "", () => { try { ShellFiles.Reveal(item.Path); } catch (Exception ex) { ShowToast(ex.Message); } });
+        if (_archiveSession == null) Add("复制完整路径", "Ctrl+Shift+C", () => CopyPhoto(item, true));
+        Add(_archiveSession != null ? "在资源管理器中显示图包" : "在资源管理器中显示", "", () =>
+        {
+            try { ShellFiles.Reveal(_archiveSession?.ArchivePath ?? item.Path); } catch (Exception ex) { ShowToast(ex.Message); }
+        });
         Add("图片信息", "Alt+Enter", () => ShowPhotoInfo(item));
-        menu.Items.Add(new Separator());
-        Add("移到回收站…", "Delete", () => _ = RecyclePhotoAsync(item));
+        if (Preview.Visibility == Visibility.Visible)
+        {
+            menu.Items.Add(new Separator());
+            AddToggle("显示底部缩略图条 (G)", _showFilmstrip, ToggleFilmstrip);
+            AddToggle("窗口置顶 (T)", Topmost, ToggleTopmost);
+            AddToggle("滚轮切图（按住 Ctrl 缩放）", ZoomView.WheelNavigates, ToggleWheelMode);
+            AddToggle("单窗口复用（双击图片在当前窗口打开）", _settings.SingleInstance, ToggleSingleInstance);
+        }
+        if (_archiveSession == null)
+        {
+            menu.Items.Add(new Separator());
+            Add("移到回收站…", "Delete", () => _ = RecyclePhotoAsync(item));
+        }
         menu.IsOpen = true;
+    }
+    private PhotoItem[] SelectedPhotos() =>
+        Wall.SelectedIndices.OrderBy(i => i).Where(i => i >= 0 && i < _visible.Count).Select(i => _visible[i]).ToArray();
+    private void UpdateBatchBar()
+    {
+        if (BatchBar == null) return;
+        int count = Preview.Visibility != Visibility.Visible ? Wall.SelectionCount : 0;
+        if (count <= 1) { BatchBar.Visibility = Visibility.Collapsed; return; }
+        BatchCountText.Text = $"已选 {count} 张";
+        bool allowMutate = _archiveSession == null;
+        BatchFavoriteButton.Visibility = allowMutate ? Visibility.Visible : Visibility.Collapsed;
+        BatchMoveButton.Visibility = allowMutate ? Visibility.Visible : Visibility.Collapsed;
+        BatchRecycleButton.Visibility = allowMutate ? Visibility.Visible : Visibility.Collapsed;
+        BatchBar.Visibility = Visibility.Visible;
+    }
+    private void BatchClear_Click(object sender, RoutedEventArgs e) => Wall.ClearMultiSelection();
+    private async void BatchFavorite_Click(object sender, RoutedEventArgs e) => await BatchFavoriteAsync(SelectedPhotos());
+    private async void BatchCopy_Click(object sender, RoutedEventArgs e) => await BatchTransferAsync(SelectedPhotos(), false);
+    private async void BatchMove_Click(object sender, RoutedEventArgs e) => await BatchTransferAsync(SelectedPhotos(), true);
+    private async void BatchRecycle_Click(object sender, RoutedEventArgs e) => await BatchRecycleAsync(SelectedPhotos());
+    private async Task BatchFavoriteAsync(PhotoItem[] items)
+    {
+        if (items.Length == 0 || _archiveSession != null || _fileOperationBusy || _isLoading) return;
+        try
+        {
+            bool add = items.Any(p => !_favorites.Contains(p.Path));
+            int changed = 0;
+            foreach (var item in items)
+            {
+                if (add && !_favorites.Contains(item.Path)) { _favorites.Toggle(item.Path); item.IsFavorite = true; changed++; }
+                else if (!add && _favorites.Contains(item.Path)) { _favorites.Toggle(item.Path); item.IsFavorite = false; changed++; }
+            }
+            UpdateLibraryNavigation(); Wall.InvalidateVisual();
+            ShowToast(add ? $"已收藏 {changed} 张图片" : $"已取消收藏 {changed} 张图片");
+            if (_favoritesView && !add) await ReloadLibraryAsync();
+        }
+        catch (Exception ex) { ShowToast("批量收藏未完成：" + ex.Message); }
+    }
+    private async Task BatchTransferAsync(PhotoItem[] items, bool move)
+    {
+        if (items.Length == 0 || _fileOperationBusy || _isLoading) return;
+        if (move && _archiveSession != null) { ShowToast("图包文件不支持移动，请使用复制到文件夹。"); return; }
+        var dialog = new OpenFolderDialog { Title = move ? $"将 {items.Length} 张图片移动到…" : $"将 {items.Length} 张图片复制到…", InitialDirectory = _folder ?? Path.GetDirectoryName(items[0].Path)!, Multiselect = false };
+        if (dialog.ShowDialog(this) != true) return;
+        _fileOperationBusy = true; _detailCts.Cancel(); _neighborCts.Cancel(); _thumbCts.Cancel();
+        ShowToast(move ? $"正在移动 {items.Length} 张图片…" : $"正在复制 {items.Length} 张图片…");
+        int succeeded = 0, skipped = 0;
+        try
+        {
+            foreach (var item in items)
+            {
+                try
+                {
+                    string target = await PhotoFiles.TransferAsync(item.Path, dialog.FolderName, move);
+                    if (move) { try { _favorites.Relocate(item.Path, target); } catch { } }
+                    succeeded++;
+                }
+                catch { skipped++; }
+            }
+            ShowToast(skipped > 0 ? $"已完成 {succeeded} 张，跳过 {skipped} 张（同名或不可访问）" : (move ? $"已移动 {succeeded} 张图片" : $"已复制 {succeeded} 张图片"));
+        }
+        finally { _fileOperationBusy = false; UpdateLibraryNavigation(); }
+        if (move && succeeded > 0) await ReloadLibraryAsync();
+    }
+    private async Task BatchRecycleAsync(PhotoItem[] items)
+    {
+        if (items.Length == 0 || _archiveSession != null || _fileOperationBusy || _isLoading) return;
+        if (MessageBox.Show(this, $"将选中的 {items.Length} 张图片移到 Windows 回收站？\n\n成功后可在回收站中恢复。", "批量移到回收站", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        var owner = new WindowInteropHelper(this).Handle;
+        _fileOperationBusy = true; _detailCts.Cancel(); _neighborCts.Cancel(); _thumbCts.Cancel();
+        ShowToast($"正在将 {items.Length} 张图片移到回收站…");
+        int succeeded = 0, skipped = 0;
+        try
+        {
+            foreach (var item in items)
+            {
+                try
+                {
+                    PhotoFiles.RequireRecyclableFile(item.Path);
+                    await ShellFiles.RecycleAsync(item.Path, owner);
+                    try { _favorites.Remove(item.Path); } catch { }
+                    succeeded++;
+                }
+                catch { skipped++; }
+            }
+            ShowToast(skipped > 0 ? $"已移到回收站 {succeeded} 张，跳过 {skipped} 张" : $"已将 {succeeded} 张图片移到回收站");
+        }
+        finally { _fileOperationBusy = false; UpdateLibraryNavigation(); }
+        if (succeeded > 0) await ReloadLibraryAsync();
+    }
+    private void CopyPhotos(IReadOnlyList<PhotoItem> items)
+    {
+        if (items.Count == 0) return;
+        try
+        {
+            var paths = new StringCollection();
+            foreach (var item in items) paths.Add(item.Path);
+            Clipboard.SetFileDropList(paths);
+            ShowToast($"已复制 {items.Count} 个图片文件，可粘贴到资源管理器。");
+        }
+        catch (ExternalException) { ShowToast("剪贴板正在使用，请稍后重试。"); }
+    }
+    private async Task ExportCurrentPhotoAsync()
+    {
+        if (_clipboardImage != null && Preview.Visibility == Visibility.Visible) { SaveClipboardImage(); return; }
+        if (CurrentPhoto is { } item) await ExportPhotoAsync(item);
+    }
+    private async Task ExportPhotoAsync(PhotoItem item)
+    {
+        if (_fileOperationBusy || _isLoading) return;
+        string stem = Path.GetFileNameWithoutExtension(item.Name);
+        var dialog = new SaveFileDialog
+        {
+            Title = "另存为 / 转换格式",
+            Filter = "PNG 图片 (*.png)|*.png|JPEG 图片 (*.jpg)|*.jpg|WebP 图片 (*.webp)|*.webp|BMP 位图 (*.bmp)|*.bmp",
+            DefaultExt = ".png",
+            FileName = stem + ".png"
+        };
+        if (_folder != null && Directory.Exists(_folder)) dialog.InitialDirectory = _folder;
+        if (dialog.ShowDialog(this) != true) return;
+        int rotation = Preview.Visibility == Visibility.Visible && CurrentPhoto?.Path.Equals(item.Path, StringComparison.OrdinalIgnoreCase) == true
+            ? ZoomView.Rotation
+            : 0;
+        ShowToast("正在导出图片…");
+        try
+        {
+            await ImageExporter.ExportAsync(item.Path, dialog.FileName, rotation, 90);
+            ShowToast("已导出：" + Path.GetFileName(dialog.FileName));
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "导出没有完成。\n\n" + ex.Message, "清览", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
     }
     private void CopyPhoto(PhotoItem item, bool pathOnly)
     {
@@ -251,6 +589,7 @@ public partial class MainWindow
     private async Task RenamePhotoAsync(PhotoItem item)
     {
         if (_fileOperationBusy || _isLoading) return;
+        if (_archiveSession != null) { ShowToast("图包中的图片不支持原地重命名。"); return; }
         var dialog = new RenameDialog(this, item); if (dialog.ShowDialog() != true) return;
         var result = await MutatePhotoAsync(item, "正在重命名…", async () => await Task.Run(() => PhotoFiles.Rename(item.Path, dialog.Stem)), true, "已重命名", reloadOnSuccess: false);
         if (result.Changed && result.Target != null) await ReplacePhotoInPlaceAsync(item, result.Target);
@@ -258,6 +597,7 @@ public partial class MainWindow
     private async Task TransferPhotoAsync(PhotoItem item, bool move)
     {
         if (_fileOperationBusy || _isLoading) return;
+        if (move && _archiveSession != null) { ShowToast("图包文件不支持移动，请使用复制到文件夹。"); return; }
         var dialog = new OpenFolderDialog { Title = move ? "选择移动到的文件夹" : "选择复制到的文件夹", InitialDirectory = Path.GetDirectoryName(item.Path)!, Multiselect = false };
         if (dialog.ShowDialog(this) != true) return;
         bool inScope = IsFolderInCurrentView(dialog.FolderName);
@@ -267,6 +607,7 @@ public partial class MainWindow
     private async Task RecyclePhotoAsync(PhotoItem item)
     {
         if (_fileOperationBusy || _isLoading) return;
+        if (_archiveSession != null) { ShowToast("图包中的临时图片不支持移到回收站。"); return; }
         try { PhotoFiles.RequireRecyclableFile(item.Path); } catch (Exception ex) { ShowToast(ex.Message); return; }
         if (MessageBox.Show(this, $"将这张图片移到 Windows 回收站？\n\n{item.Name}\n{item.Path}\n\n成功后可在回收站中恢复。", "移到回收站", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         var owner = new WindowInteropHelper(this).Handle;
@@ -576,6 +917,13 @@ public partial class MainWindow
         }
         bool viewing = Preview.Visibility == Visibility.Visible || Wall.IsKeyboardFocusWithin;
         if (!viewing || CurrentPhoto is not { } item) return false;
+        if (Preview.Visibility != Visibility.Visible && Wall.SelectionCount > 1)
+        {
+            var batch = SelectedPhotos();
+            if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.None) { await BatchFavoriteAsync(batch); return true; }
+            if (e.Key == Key.Delete && Keyboard.Modifiers == ModifierKeys.None) { await BatchRecycleAsync(batch); return true; }
+            if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control) { CopyPhotos(batch); return true; }
+        }
         if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.None) { await ToggleFavoriteAsync(item); return true; }
         if (e.Key == Key.F2 && Keyboard.Modifiers == ModifierKeys.None) { await RenamePhotoAsync(item); return true; }
         if (e.Key == Key.Delete && Keyboard.Modifiers == ModifierKeys.None) { await RecyclePhotoAsync(item); return true; }

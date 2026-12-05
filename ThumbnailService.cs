@@ -9,9 +9,9 @@ public sealed record ThumbnailFrame(BitmapSource Bitmap, int Width, int Height, 
 // Native scaling for small gallery pictures; large previews retain their isolated decoder.
 public sealed class ThumbnailService : IDisposable
 {
-    private readonly SemaphoreSlim _nativeSlot = new(1);
-    private readonly SemaphoreSlim _cacheSlots = new(2);
-    private readonly ImageService _fallback = new(1);
+    private readonly SemaphoreSlim _nativeSlot = new(Math.Clamp(Environment.ProcessorCount / 4, 2, 4));
+    private readonly SemaphoreSlim _cacheSlots = new(4);
+    private readonly ImageService _fallback = new(2);
     private readonly CancellationTokenSource _lifetime = new();
     private bool _disposed;
     internal int ActiveWorkerCount => _fallback.ActiveWorkerCount;

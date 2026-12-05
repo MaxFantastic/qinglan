@@ -36,7 +36,7 @@ public static class PreviewTests
                 oldTotalMs = beforeMs, newTotalMs = afterMs, residentLookupMs = cachedMs, frame.Decoder });
         }
         static double Median(List<double> values) => values.Order().ElementAt(values.Count / 2);
-        var report = new { version = "0.6.0", samples = items.Length,
+        var report = new { version = "0.7.0", samples = items.Length,
             method = "同机顺序测试；旧版链路使用空应用磁盘缓存，新版使用空大图内存缓存。包含解码完成与像素准备，不包含屏幕呈现；操作系统文件缓存可能已热。首个样本包含各自管线初始化。",
             oldMedianMs = Median(oldTimes), newMedianMs = Median(newTimes), residentMedianMs = Median(hitTimes), images = rows };
         File.WriteAllText(Path.Combine(output, "preview-benchmark.json"), JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
@@ -159,7 +159,32 @@ public static class PreviewTests
         Check("uncached-square-preview-fits", squareFits && uiError == null);
         Check("direct-open-without-a-gallery-origin-has-no-pop-animation", noNavigationPop && uiError == null);
         Check("detail-upgrade-does-not-start-an-open-animation", upgradeDoesNotOpen && uiError == null);
-        File.WriteAllText(Path.Combine(folder, "preview-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, tests = results, uiError = uiError?.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
+
+        // Long-image pixel budget & decode test, ICC transform, and ImageExporter test
+        int normalMax = PreviewService.MaxEdgeForDimensions(6000, 4000);
+        int tallMax = PreviewService.MaxEdgeForDimensions(1080, 18000);
+        Check("long-image-edge-budget-expands-for-tall-screenshots", normalMax == 4096 && tallMax > 4096 && tallMax <= 16384 && (long)tallMax * (1080L * tallMax / 18000) <= PreviewService.MaxPreviewPixels + 20000);
+
+        string tallPath = Path.Combine(folder, "tall-strip.jpg");
+        using (var tallImg = new MagickImage(MagickColors.Teal, 600, 6000)) { tallImg.Quality = 85; tallImg.Write(tallPath); }
+        var tallFrame = await previews.LoadAsync(PhotoItem.FromFile(tallPath), size: 6144);
+        Check("tall-image-decodes-beyond-4096-limit", tallFrame.Bitmap.PixelHeight == 6000 && tallFrame.Bitmap.PixelWidth == 600);
+
+        string iccPath = Path.Combine(folder, "adobe-icc.jpg");
+        using (var iccImg = new MagickImage(MagickColors.OrangeRed, 160, 120))
+        {
+            iccImg.SetProfile(ColorProfiles.AdobeRGB1998);
+            iccImg.Write(iccPath);
+        }
+        var iccReply = await reference.DecodeAsync(PhotoItem.FromFile(iccPath), 160);
+        Check("magick-icc-transform-succeeds", iccReply.Ok && iccReply.Width == 160 && iccReply.Height == 120);
+
+        string exportedJpg = Path.Combine(folder, "exported-rotated.jpg");
+        await ImageExporter.ExportAsync(transparent, exportedJpg, rotationDegrees: 90, quality: 92);
+        using (var expInfo = new MagickImage(exportedJpg))
+            Check("image-exporter-converts-and-rotates", expInfo.Format == MagickFormat.Jpeg && expInfo.Width == 80 && expInfo.Height == 120);
+
+        File.WriteAllText(Path.Combine(folder, "preview-test-report.json"), JsonSerializer.Serialize(new { version = "0.7.0", allPassed, tests = results, uiError = uiError?.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
     private static byte[] Pixel(BitmapSource source, double x, double y)

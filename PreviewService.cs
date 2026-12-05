@@ -15,7 +15,7 @@ public sealed class PreviewService : IDisposable
     private readonly Dictionary<string, LinkedListNode<CacheEntry>> _cache = new();
     private readonly LinkedList<CacheEntry> _order = new();
     private sealed record CacheEntry(string Key, string File, PreviewFrame Frame, long Bytes);
-    private readonly SemaphoreSlim _slots = new(1);
+    private readonly SemaphoreSlim _slots = new(2);
     private readonly CancellationTokenSource _lifetime = new();
     private readonly ImageService _fallback = new(1);
     private readonly long _budget;
@@ -24,9 +24,29 @@ public sealed class PreviewService : IDisposable
     private static readonly HashSet<string> NativeFormats = new(StringComparer.OrdinalIgnoreCase)
         { ".jpg", ".jpeg", ".jfif", ".png", ".bmp", ".gif", ".tif", ".tiff", ".ico" };
     public const int DefaultEdge = 1600;
-    public PreviewService(long budget = 48L * 1024 * 1024) => _budget = budget;
+    public const int MaxNormalEdge = 4096;
+    public const int MaxLongEdge = 16384;
+    public const long MaxPreviewPixels = 12_000_000;
+    public PreviewService(long budget = 96L * 1024 * 1024) => _budget = budget;
     public long CachedBytes { get { lock (_gate) return _bytes; } }
-    public static int Resolution(double pixels) => pixels <= 960 ? 960 : pixels <= 1280 ? 1280 : pixels <= 1600 ? 1600 : pixels <= 2048 ? 2048 : pixels <= 2560 ? 2560 : pixels <= 3200 ? 3200 : 4096;
+    public static int MaxEdgeForDimensions(int width, int height)
+    {
+        if (width <= 0 || height <= 0) return MaxNormalEdge;
+        double ratio = Math.Max((double)width / height, (double)height / width);
+        if (ratio < 2.5) return MaxNormalEdge;
+        double scale = Math.Min(1.0, Math.Sqrt((double)MaxPreviewPixels / ((long)width * height)));
+        int budgetEdge = (int)Math.Floor(Math.Max(width, height) * scale);
+        return Math.Clamp(budgetEdge, MaxNormalEdge, MaxLongEdge);
+    }
+    public static int Resolution(double pixels, int maxEdge = MaxNormalEdge)
+    {
+        int capped = Math.Clamp(maxEdge, 960, MaxLongEdge);
+        int tier = pixels <= 960 ? 960 : pixels <= 1280 ? 1280 : pixels <= 1600 ? 1600 :
+            pixels <= 2048 ? 2048 : pixels <= 2560 ? 2560 : pixels <= 3200 ? 3200 :
+            pixels <= 4096 ? 4096 : pixels <= 6144 ? 6144 : pixels <= 8192 ? 8192 :
+            pixels <= 12288 ? 12288 : 16384;
+        return Math.Min(tier, capped);
+    }
     private static string FileKey(PhotoItem item) => AppPaths.Key(item, 0);
     public PreviewFrame? TryGet(PhotoItem item, int size = DefaultEdge)
     {
@@ -46,7 +66,7 @@ public sealed class PreviewService : IDisposable
     }
     public async Task<PreviewFrame> LoadAsync(PhotoItem item, CancellationToken token = default, int size = DefaultEdge)
     {
-        size = Resolution(Math.Clamp(size, 32, 4096));
+        size = Resolution(Math.Clamp(size, 32, MaxLongEdge), MaxLongEdge);
         string file = FileKey(item), key = file + ":" + size;
         while (true)
         {
@@ -88,10 +108,21 @@ public sealed class PreviewService : IDisposable
             PreviewFrame? frame = null;
             if (NativeFormats.Contains(Path.GetExtension(item.Path)))
             {
-                try { frame = await NativePreviewDecoder.LoadAsync(item.Path, size, token).ConfigureAwait(false); }
-                catch (OperationCanceledException) { throw; }
-                catch (ImageTooLargeException) { throw; }
-                catch { /* Unsupported WIC encoding/profile: retain the independent Magick fallback. */ }
+                bool allowInProcess = item.Length <= 24L * 1024 * 1024 && size <= MaxNormalEdge;
+                if (allowInProcess)
+                {
+                    try { frame = await Task.Run(() => LoadNative(item.Path, size, 16_000_000, token), token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { throw; }
+                    catch (ImageTooLargeException) { throw; }
+                    catch { /* Large non-JPEG or exotic WIC encoding falls back to isolated decoder below. */ }
+                }
+                if (frame == null)
+                {
+                    try { frame = await NativePreviewDecoder.LoadAsync(item.Path, size, token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { throw; }
+                    catch (ImageTooLargeException) { throw; }
+                    catch { /* Unsupported WIC encoding/profile: retain the independent Magick fallback. */ }
+                }
             }
             if (frame == null)
             {
@@ -214,18 +245,21 @@ public sealed class PreviewService : IDisposable
         }
         return false;
     }
-    internal static PreviewFrame LoadNative(string path, int size = DefaultEdge, long nonJpegPixelLimit = 200_000_000)
+    internal static PreviewFrame LoadNative(string path, int size = DefaultEdge, long nonJpegPixelLimit = 200_000_000, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnDemand);
         var header = decoder.Frames[0];
         int width = header.PixelWidth, height = header.PixelHeight;
         if ((long)width * height > 200_000_000) throw new ImageTooLargeException();
+        if (size > MaxNormalEdge) size = Math.Min(size, MaxEdgeForDimensions(width, height));
         if (decoder is not JpegBitmapDecoder && (long)width * height > nonJpegPixelLimit) throw new NotSupportedException("使用受限后台解码");
         // WIC JPEG/PNG can decode to size. Other large codecs can allocate the full source;
         // use the bounded, recyclable Magick worker for those instead.
         if (decoder is not JpegBitmapDecoder and not PngBitmapDecoder && (long)width * height > 8_000_000)
             throw new NotSupportedException("使用受限后台解码");
+        token.ThrowIfCancellationRequested();
         int orientation = 1;
         if (header.Metadata is BitmapMetadata metadata)
         {
@@ -240,6 +274,7 @@ public sealed class PreviewService : IDisposable
         if (width >= height && width > size) image.DecodePixelWidth = size;
         else if (height > size) image.DecodePixelHeight = size;
         image.EndInit();
+        token.ThrowIfCancellationRequested();
         BitmapSource source = image;
         // Honor embedded profiles before detaching the image from its decoder.
         if (header.ColorContexts is { Count: > 0 })
@@ -258,6 +293,7 @@ public sealed class PreviewService : IDisposable
             if (orientation >= 5) (width, height) = (height, width);
         }
         source = new FormatConvertedBitmap(source, PixelFormats.Pbgra32, null, 0);
+        token.ThrowIfCancellationRequested();
         int stride = checked(source.PixelWidth * 4);
         int count = checked(stride * source.PixelHeight); var pixels = Marshal.AllocHGlobal(count);
         try

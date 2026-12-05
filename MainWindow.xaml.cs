@@ -18,13 +18,14 @@ public partial class MainWindow : Window
     private List<PhotoItem> _all = [];
     private List<PhotoItem> _visible = [];
     private string? _folder;
-    private CancellationTokenSource _folderCts = new(), _thumbCts = new();
+    private CancellationTokenSource _folderCts = new(), _thumbCts = new(), _filmstripCts = new();
     private CancellationTokenSource _previewCts = new(), _neighborCts = new(), _detailCts = new(), _exifCts = new();
     private readonly DispatcherTimer _detailTimer = new() { Interval = TimeSpan.FromMilliseconds(220) };
     private readonly DispatcherTimer _fullScreenChromeTimer = new() { Interval = TimeSpan.FromMilliseconds(2200) };
+    private readonly DispatcherTimer _previewIdleClearTimer = new() { Interval = TimeSpan.FromSeconds(15) };
     private int _basePreviewEdge = PreviewService.DefaultEdge, _navigationDirection = 1;
     private readonly ThumbnailWorkSet _pending = new();
-    private readonly DispatcherTimer _thumbTimer = new() { Interval = TimeSpan.FromMilliseconds(70) };
+    private readonly DispatcherTimer _thumbTimer = new() { Interval = TimeSpan.FromMilliseconds(25) };
     private readonly DispatcherTimer _layoutTimer = new() { Interval = TimeSpan.FromMilliseconds(65) };
     private readonly DispatcherTimer _searchTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private readonly UserSettings _settings = UserSettings.Load();
@@ -36,10 +37,12 @@ public partial class MainWindow : Window
     private WindowState _oldWindowState;
     private WindowStyle _oldWindowStyle;
     private readonly string? _initial;
+    private readonly SingleInstanceHost? _instanceHost;
 
-    public MainWindow(string? initial)
+    public MainWindow(string? initial, SingleInstanceHost? instanceHost = null)
     {
         _initial = initial;
+        _instanceHost = instanceHost;
         InitializeComponent();
         // Point seeking consumes mouse input inside Slider; also receive handled events to establish keyboard focus.
         SizeSlider.AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler(Slider_PreviewMouseDown), true);
@@ -66,11 +69,31 @@ public partial class MainWindow : Window
         InitializePresentation();
         Wall.OpenRequested += item => _ = OpenPreviewAsync(_visible.IndexOf(item), true);
         Wall.SelectionChanged += SelectionChanged;
+        Wall.MultiSelectionChanged += UpdateBatchBar;
         Wall.ContextRequested += item => OpenPhotoMenu(item, Wall, true);
         Wall.ViewChanged += () => { if (!_closed && !_thumbTimer.IsEnabled) _thumbTimer.Start(); };
         ZoomView.ZoomChanged += percent => ZoomText.Text = percent > 0 ? $"{percent:0}%" : "—";
         ZoomView.ViewChanged += () => { _detailTimer.Stop(); if (!_closed && Preview.Visibility == Visibility.Visible) _detailTimer.Start(); };
+        ZoomView.NavigateRequested += delta => { if (_clipboardImage == null && _visible.Count > 0) _ = OpenPreviewAsync(Math.Clamp(_previewIndex + delta, 0, _visible.Count - 1)); };
+        Filmstrip.Images = Wall.Images;
+        Filmstrip.ItemClicked += idx => _ = OpenPreviewAsync(idx);
+        Filmstrip.VisibleItemsChanged += items => RequestFilmstripThumbnails(items);
+        _instanceHost?.StartServer(SingleInstanceHost.PipeNameFor(AppPaths.Root), incoming =>
+        {
+            Dispatcher.BeginInvoke(async () =>
+            {
+                if (_closed) return;
+                if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+                Activate();
+                if (!string.IsNullOrWhiteSpace(incoming)) await OpenPathAsync(incoming);
+            });
+        });
         _detailTimer.Tick += async (_, _) => { _detailTimer.Stop(); await RefineZoomAsync(); };
+        _previewIdleClearTimer.Tick += (_, _) =>
+        {
+            _previewIdleClearTimer.Stop();
+            if (!_closed && Preview.Visibility != Visibility.Visible) _previews.Clear();
+        };
         _fullScreenChromeTimer.Tick += (_, _) =>
         {
             _fullScreenChromeTimer.Stop();
@@ -92,11 +115,14 @@ public partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
-            _closed = true; _folderCts.Cancel(); _thumbCts.Cancel();
+            _closed = true; _folderCts.Cancel(); _thumbCts.Cancel(); _filmstripCts.Cancel();
             _previewCts.Cancel(); _detailCts.Cancel(); _neighborCts.Cancel(); _exifCts.Cancel();
-            _detailTimer.Stop(); _fullScreenChromeTimer.Stop();
+            _detailTimer.Stop(); _fullScreenChromeTimer.Stop(); _previewIdleClearTimer.Stop();
             _thumbTimer.Stop(); _layoutTimer.Stop(); _searchTimer.Stop(); _images.Dispose(); _previews.Dispose();
             _toastTimer.Stop();
+            StopFolderWatcher();
+            _archiveSession?.Dispose(); _archiveSession = null;
+            _instanceHost?.Dispose();
             StopAnimation();
             bool maximized = _fullScreen ? _oldWindowState == WindowState.Maximized : WindowState == WindowState.Maximized;
             var saveBounds = (!_fullScreen && WindowState == WindowState.Normal) ? new Rect(Left, Top, Width, Height) : RestoreBounds;
@@ -112,6 +138,8 @@ public partial class MainWindow : Window
             }
             _settings.WindowMaximized = maximized;
             _settings.PreviewBackdrop = (int)ZoomView.Backdrop;
+            _settings.WheelNavigates = ZoomView.WheelNavigates;
+            _settings.ShowFilmstrip = _showFilmstrip;
             _settings.Dark = _dark; _settings.TileWidth = SizeSlider.Value; _settings.Square = Wall.Square;
             _settings.ShowNames = Wall.ShowNames; _settings.Sort = SortBox.SelectedIndex; _settings.SortDescending = _sortDescending; _settings.Save();
         };
@@ -132,12 +160,13 @@ public partial class MainWindow : Window
     private async void OpenImage_Click(object sender, RoutedEventArgs e)
     {
         if (_fileOperationBusy) { ShowToast("正在处理文件，请稍候。"); return; }
-        var dialog = new OpenFileDialog { Title = "打开图片", Filter = "图片文件|*.jpg;*.jpeg;*.jfif;*.png;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.heic;*.heif;*.avif;*.jxl;*.svg;*.psd;*.dng;*.cr2;*.cr3;*.nef;*.arw;*.orf;*.rw2|所有文件|*.*" };
+        var dialog = new OpenFileDialog { Title = "打开图片或图包", Filter = "图片与图包|*.jpg;*.jpeg;*.jfif;*.png;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.heic;*.heif;*.avif;*.jxl;*.svg;*.psd;*.dng;*.cr2;*.cr3;*.nef;*.arw;*.orf;*.rw2;*.zip;*.cbz|所有文件|*.*" };
         if (dialog.ShowDialog(this) == true) await OpenPathAsync(dialog.FileName);
     }
     private async Task OpenPathAsync(string path)
     {
         if (Directory.Exists(path)) await OpenFolderAsync(path);
+        else if (File.Exists(path) && ArchiveLibrary.IsArchive(path)) await OpenArchiveAsync(path);
         else if (File.Exists(path))
         {
             string fullPath = Path.GetFullPath(path);
@@ -145,19 +174,21 @@ public partial class MainWindow : Window
             _clipboardImage = null;
             SearchBox.Clear();
             FormatBox.SelectedIndex = 0;
-            if (!_favoritesView && _folder != null && _folder.Equals(folder, StringComparison.OrdinalIgnoreCase))
+            if (_archiveSession == null && !_favoritesView && _folder != null && _folder.Equals(folder, StringComparison.OrdinalIgnoreCase))
             {
                 int existing = _visible.FindIndex(p => p.Path.Equals(fullPath, StringComparison.OrdinalIgnoreCase));
                 if (existing >= 0) { await OpenPreviewAsync(existing); return; }
             }
             await OpenSingleFileFastAsync(fullPath, folder);
         }
-        else ShowToast("找不到这个图片或文件夹。它可能已被移动，请重新选择。");
+        else ShowToast("找不到这个图片、文件夹或图包。它可能已被移动，请重新选择。");
     }
     private async Task OpenSingleFileFastAsync(string fullPath, string folder)
     {
         if (_closed || _fileOperationBusy) return;
         StopAnimation();
+        StopFolderWatcher();
+        _archiveSession?.Dispose(); _archiveSession = null;
         _neighborCts.Cancel(); _detailCts.Cancel(); _previewCts.Cancel(); _exifCts.Cancel();
         _folderCts.Cancel(); _folderCts = new(); _thumbCts.Cancel(); _thumbCts = new(); _pending.Clear();
         int version = ++_folderVersion;
@@ -234,6 +265,7 @@ public partial class MainWindow : Window
             {
                 _previewIndex = newIndex >= 0 ? newIndex : 0;
                 PreviewCount.Text = _visible.Count > 0 ? $"{_previewIndex + 1} / {_visible.Count}" : "0 / 0";
+                Filmstrip.Items = _visible; Filmstrip.SelectedIndex = _previewIndex;
                 Wall.Select(_previewIndex);
                 if (newIndex >= 0 && _previewReadyVersion == _previewVersion)
                     ScheduleNeighbors(_previewIndex, _previewVersion);
@@ -244,6 +276,7 @@ public partial class MainWindow : Window
                 Reflow();
                 RequestThumbnails();
             }
+            StartFolderWatcher(folder, recursive);
         }
         catch (OperationCanceledException) { }
         catch
@@ -266,7 +299,8 @@ public partial class MainWindow : Window
         EmptyState.Visibility = _visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyTitle.Text = _all.Count == 0 ? (_favoritesView ? "还没有可显示的收藏" : "这个文件夹里还没有图片") : "没有匹配的图片";
         EmptyDescription.Text = _all.Count == 0 ? (_favoritesView ? "把喜欢的照片收藏在一起。暂时离线的记录会保留。" : "打开其他文件夹，或在筛选中包含子文件夹。") : "试试其他名称，或清除格式与搜索筛选。";
-        EmptyOpenButton.Visibility = _all.Count == 0 && !_favoritesView ? Visibility.Visible : Visibility.Collapsed;
+        EmptyOpenButton.Visibility = _all.Count == 0 && !_favoritesView && _archiveSession == null ? Visibility.Visible : Visibility.Collapsed;
+        UpdateBatchBar();
         UpdateStatus();
     }
     private void Reflow()
@@ -339,13 +373,16 @@ public partial class MainWindow : Window
             if (fromGallery && tile != null && tile.Bounds.Bottom > _returnOffset && tile.Bounds.Top < _returnOffset + Scroller.ViewportHeight)
                 origin = Wall.TransformToVisual(Root).TransformBounds(tile.Bounds);
         }
+        _previewIdleClearTimer.Stop();
         _detailTimer.Stop(); _detailCts.Cancel(); _neighborCts.Cancel(); _previewCts.Cancel(); _previewCts = new(); _exifCts.Cancel();
         var token = _previewCts.Token;
         _thumbCts.Cancel(); Preview.Visibility = Visibility.Visible; _previewIndex = index;
+        UpdateBatchBar();
         Wall.Select(index);
         var item = _visible[index]; var version = ++_previewVersion;
         PreviewName.Text = item.Name; PreviewCount.Text = $"{index + 1} / {_visible.Count}";
         PreviewName.ToolTip = item.Path; UpdateFavoriteButton(item);
+        Filmstrip.Items = _visible; Filmstrip.SelectedIndex = index;
         UpdateInfoPanel(item);
         SyncFullScreenPreviewChrome();
         PreviewDetail.Text = item.Width > 0 ? $"{item.Width:N0} × {item.Height:N0}  ·  {item.Extension}" : item.Extension;
@@ -361,9 +398,15 @@ public partial class MainWindow : Window
         _basePreviewEdge = Math.Min(2560, PreviewService.Resolution(fitPixels));
         var cached = _previews.TryGet(item, _basePreviewEdge); var available = cached ?? _previews.TryGet(item, 0);
         var thumb = Wall.Images.Get(item.Path);
+        PreviewNotice.Text = ""; PreviewLoadingHint.Text = "正在细化画面…"; PreviewLoadingHint.Visibility = Visibility.Collapsed;
+        if (cached != null && (!entering || origin == null || thumb == null))
+        {
+            ZoomView.SetImage(cached.Bitmap, cached.Width, cached.Height, cached.HasAlpha);
+            ZoomView.Focus();
+            ShowPreviewDetails(item, cached, version); ScheduleNeighbors(index, version); _ = StartAnimationAsync(item, version, token); return;
+        }
         bool initialAlpha = available?.HasAlpha ?? false;
         ZoomView.SetImage(entering ? thumb ?? available?.Bitmap : available?.Bitmap ?? thumb, available?.Width ?? item.Width, available?.Height ?? item.Height, initialAlpha); ZoomView.Focus();
-        PreviewNotice.Text = ""; PreviewLoadingHint.Text = "正在细化画面…"; PreviewLoadingHint.Visibility = Visibility.Collapsed;
         if (entering && origin != null && thumb != null)
         {
             var relative = Root.TransformToVisual(ZoomView).TransformBounds(origin.Value);
@@ -412,19 +455,25 @@ public partial class MainWindow : Window
     {
         _neighborCts.Cancel(); _neighborCts = new();
         if (AnimationProbe.Candidate(_visible[index].Path)) return;
-        var neighbors = new[] { index + _navigationDirection }.Where(i => i >= 0 && i < _visible.Count).Select(i => _visible[i]).Where(p => !AnimationProbe.Candidate(p.Path)).ToArray();
-        _ = WarmNeighborsAsync(neighbors, version, _neighborCts.Token);
+        int[] candidateIndices = [index + _navigationDirection, index + 2 * _navigationDirection, index - _navigationDirection];
+        var neighbors = candidateIndices
+            .Distinct()
+            .Where(i => i >= 0 && i < _visible.Count && i != index)
+            .Select(i => _visible[i])
+            .Where(p => !AnimationProbe.Candidate(p.Path))
+            .ToArray();
+        if (neighbors.Length > 0) _ = WarmNeighborsAsync(neighbors, version, _neighborCts.Token);
     }
     private async Task WarmNeighborsAsync(PhotoItem[] neighbors, int version, CancellationToken token)
     {
         try
         {
-            await Task.Delay(350, token);
+            await Task.Delay(30, token);
             foreach (var neighbor in neighbors)
             {
                 token.ThrowIfCancellationRequested();
                 if (_closed || version != _previewVersion) return;
-                try { await _previews.LoadAsync(neighbor, token, Math.Min(1280, _basePreviewEdge)); } catch (OperationCanceledException) { throw; } catch { }
+                try { await _previews.LoadAsync(neighbor, token, _basePreviewEdge); } catch (OperationCanceledException) { throw; } catch { }
             }
         }
         catch (OperationCanceledException) { }
@@ -432,7 +481,8 @@ public partial class MainWindow : Window
     private async Task RefineZoomAsync()
     {
         if (_closed || _clipboardImage != null || Preview.Visibility != Visibility.Visible || _previewReadyVersion != _previewVersion || _visible.ElementAtOrDefault(_previewIndex) is not { } item || AnimationProbe.Candidate(item.Path) || ZoomView.CurrentImage == null) return;
-        int desired = PreviewService.Resolution(Math.Max(item.Width, item.Height) * ZoomView.ZoomPercent / 100 * VisualTreeHelper.GetDpi(ZoomView).DpiScaleX);
+        int maxEdge = PreviewService.MaxEdgeForDimensions(item.Width, item.Height);
+        int desired = PreviewService.Resolution(Math.Max(item.Width, item.Height) * ZoomView.ZoomPercent / 100 * VisualTreeHelper.GetDpi(ZoomView).DpiScaleX, maxEdge);
         if (Math.Max(ZoomView.CurrentImage.PixelWidth, ZoomView.CurrentImage.PixelHeight) >= Math.Min(desired, Math.Max(item.Width, item.Height))) return;
         _detailCts.Cancel(); _detailCts = CancellationTokenSource.CreateLinkedTokenSource(_previewCts.Token); _neighborCts.Cancel();
         int version = _previewVersion; var token = _detailCts.Token;
@@ -452,17 +502,45 @@ public partial class MainWindow : Window
         _clipboardImage = null;
         StopAnimation();
         if (_fullScreen) ToggleFullScreen();
-        _previewCts.Cancel(); _neighborCts.Cancel(); _detailCts.Cancel(); _exifCts.Cancel(); _detailTimer.Stop();
+        _previewCts.Cancel(); _neighborCts.Cancel(); _detailCts.Cancel(); _exifCts.Cancel(); _filmstripCts.Cancel(); _detailTimer.Stop();
         ++_previewVersion; Preview.Visibility = Visibility.Collapsed; ZoomView.SetImage(null);
-        FavoriteButton.IsEnabled = !_fileOperationBusy && _favorites.LoadWarning == null;
+        Filmstrip.SelectedIndex = -1;
+        FavoriteButton.IsEnabled = _archiveSession == null && !_fileOperationBusy && _favorites.LoadWarning == null;
         SyncFullScreenPreviewChrome();
-        _previews.Clear();
+        _previewIdleClearTimer.Stop();
+        _previewIdleClearTimer.Start();
         Reflow();
         var entry = !wasClipboard && _previewIndex >= 0 ? Wall.Layout.Entries.FirstOrDefault(e => e.Index == _previewIndex) : null;
         if (entry != null) _returnOffset = GalleryPresentation.KeepVisible(entry.Bounds, _returnOffset, Scroller.ViewportHeight);
         Scroller.ScrollToVerticalOffset(_returnOffset);
         if (!wasClipboard && _previewIndex >= 0 && _previewIndex < _visible.Count) Wall.Select(_previewIndex);
         Wall.Focus(); RequestThumbnails();
+    }
+    private void RequestFilmstripThumbnails(IReadOnlyList<PhotoItem> items)
+    {
+        if (_closed || Preview.Visibility != Visibility.Visible || !_showFilmstrip || items.Count == 0) return;
+        _filmstripCts.Cancel();
+        _filmstripCts = new();
+        var token = _filmstripCts.Token;
+        int folderVersion = _folderVersion;
+        _ = LoadFilmstripThumbnailsAsync(items, folderVersion, token);
+    }
+    private async Task LoadFilmstripThumbnailsAsync(IReadOnlyList<PhotoItem> items, int folderVersion, CancellationToken token)
+    {
+        foreach (var item in items)
+        {
+            if (token.IsCancellationRequested || _closed || folderVersion != _folderVersion) return;
+            if (item.Error != null || Wall.Images.Get(item.Path) != null) continue;
+            try
+            {
+                var frame = await _images.LoadAsync(item, 384, token);
+                if (token.IsCancellationRequested || _closed || folderVersion != _folderVersion) return;
+                Wall.Images.Put(item.Path, frame.Bitmap);
+                Filmstrip.InvalidateVisual();
+            }
+            catch (OperationCanceledException) { return; }
+            catch { }
+        }
     }
     private void RefreshRecent()
     {
@@ -504,7 +582,7 @@ public partial class MainWindow : Window
     private async void Gallery_Click(object sender, RoutedEventArgs e)
     {
         if (_fileOperationBusy) return;
-        if (_favoritesView && _folder != null) { SearchBox.Clear(); await OpenFolderAsync(_folder); }
+        if ((_favoritesView || _archiveSession != null) && _folder != null) { SearchBox.Clear(); await OpenFolderAsync(_folder); }
         else BackToGallery();
     }
     private void Back_Click(object sender, RoutedEventArgs e) => BackToGallery();
@@ -532,7 +610,7 @@ public partial class MainWindow : Window
         if (PreviewStage == null || PreviewHeader == null) return;
         if (_fullScreen && Preview.Visibility == Visibility.Visible)
         {
-            Grid.SetRow(PreviewStage, 0); Grid.SetRowSpan(PreviewStage, 4);
+            Grid.SetRow(PreviewStage, 0); Grid.SetRowSpan(PreviewStage, 5);
             PreviewHeader.Background = new SolidColorBrush(Color.FromArgb(216, 24, 26, 31));
             SetFullScreenChromeVisible(true);
             _fullScreenChromeTimer.Stop(); _fullScreenChromeTimer.Start();
@@ -551,9 +629,12 @@ public partial class MainWindow : Window
         PreviewHeader.Opacity = opacity; PreviewHeader.IsHitTestVisible = visible;
         PreviewTools.Opacity = opacity; PreviewTools.IsHitTestVisible = visible;
         AnimationBar.Opacity = opacity; AnimationBar.IsHitTestVisible = visible;
+        if (FilmstripHost != null) { FilmstripHost.Opacity = opacity; FilmstripHost.IsHitTestVisible = visible; }
     }
     private bool IsPointerOverPreviewChrome() =>
-        PreviewHeader.IsMouseOver || PreviewTools.IsMouseOver || (AnimationBar.Visibility == Visibility.Visible && AnimationBar.IsMouseOver);
+        PreviewHeader.IsMouseOver || PreviewTools.IsMouseOver ||
+        (AnimationBar.Visibility == Visibility.Visible && AnimationBar.IsMouseOver) ||
+        (FilmstripHost.Visibility == Visibility.Visible && FilmstripHost.IsMouseOver);
     private void Preview_MouseMove(object sender, MouseEventArgs e)
     {
         if (!_fullScreen || Preview.Visibility != Visibility.Visible) return;
@@ -571,7 +652,17 @@ public partial class MainWindow : Window
         if (!editing && HandleAnimationShortcut(e)) { e.Handled = true; return; }
         if (editing && e.Key != Key.F11 && e.Key != Key.F5 && !(e.Key == Key.O && Keyboard.Modifiers == ModifierKeys.Control)) return;
         if (e.Key == Key.F11) { ToggleFullScreen(); e.Handled = true; }
-        else if (e.Key == Key.Escape) { if (_fullScreen) ToggleFullScreen(); else BackToGallery(); e.Handled = true; }
+        else if (e.Key == Key.Escape)
+        {
+            if (_fullScreen) ToggleFullScreen();
+            else if (Preview.Visibility == Visibility.Visible) BackToGallery();
+            else if (Wall.SelectionCount > 1) Wall.ClearMultiSelection();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.A && Keyboard.Modifiers == ModifierKeys.Control && Preview.Visibility != Visibility.Visible && Wall.Items.Count > 0)
+        { Wall.SelectAll(); e.Handled = true; }
+        else if (e.Key == Key.T && Keyboard.Modifiers == ModifierKeys.Control) { ToggleTopmost(); e.Handled = true; }
+        else if (e.Key == Key.S && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)) { await ExportCurrentPhotoAsync(); e.Handled = true; }
         else if (Preview.Visibility == Visibility.Visible && _clipboardImage == null && e.Key is Key.Left or Key.Right)
         { await OpenPreviewAsync(Math.Clamp(_previewIndex + (e.Key == Key.Left ? -1 : 1), 0, _visible.Count - 1)); e.Handled = true; }
         else if (Preview.Visibility == Visibility.Visible && _clipboardImage == null && _visible.Count > 0 && e.Key is Key.Home or Key.End)
@@ -587,7 +678,7 @@ public partial class MainWindow : Window
         if (e.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } paths) await OpenPathAsync(paths[0]);
     }
     private void Help_Click(object sender, RoutedEventArgs e) => MessageBox.Show(this,
-        "清览 · 0.6.0\n\n双击图片 / Enter：查看大图\nCtrl + F：搜索名称或子文件夹\n0：适应窗口　1：100% 查看　+ / -：缩放\nR / Shift + R：顺时针 / 逆时针旋转\nB：切换画布背景（自动棋盘格 / 浅色 / 深色）\nI / Alt + Enter：图片信息（含 EXIF）\n右键 / Shift + F10：图片操作\nF：收藏 / 取消收藏\nF2：重命名（保留扩展名）\nDelete：移到回收站（先确认）\nCtrl + C：复制图片文件　Ctrl + Shift + C：复制完整路径\nCtrl + Alt + C：复制图像画面　Ctrl + V：粘贴查看图片\nCtrl + O：打开文件夹　F5：刷新\nCtrl + 滚轮：调整图片墙大小\nEsc：清空搜索或返回图片墙　F11：全屏（自动隐藏工具栏）\n\n左侧“图片格式关联”可单独勾选 23 种格式，添加到“打开方式”，再由 Windows 设置完成默认应用选择。移动或更换程序位置后重新保存关联。\n\n工具栏支持名称、日期、大小排序，箭头切换升降序。“筛选”内可选择图片格式、包含子文件夹或显示文件名；“清除筛选”清除格式与搜索条件。\nGIF / WebP 支持播放、暂停、逐帧、定位和倍速：空格播放/暂停，[ 和 ] 逐帧。多页文件预览第一页，RAW 尚待相机样本验证。\n打开大图时从缩略图展开，切换前后图片不重复弹出。静态图按窗口准备，放大后细化至最长边 4096；动图根据帧缓存预算自适应。1:1 表示原图像素的逻辑显示比例，超出预览上限时会使用受限预览。显示旋转不会修改原文件。", "清览", MessageBoxButton.OK, MessageBoxImage.Information);
+        "清览 · 0.7.0\n\n双击图片 / Enter：查看大图（支持直接拖入或打开 .zip / .cbz 图包）\nCtrl + A / Ctrl + 点击 / Shift + 点击：图库多选批量整理\nCtrl + F：搜索名称或子文件夹\n0：适应窗口　1：100% 查看　+ / -：缩放\nR / Shift + R：顺时针 / 逆时针旋转\nB：切换画布背景（自动棋盘格 / 浅色 / 深色）\nG：显示 / 隐藏底部缩略图条　T / Ctrl + T：窗口置顶\nI / Alt + Enter：图片信息（含 EXIF）\nCtrl + Shift + S：另存为 / 格式转换（JPG / PNG / WebP / BMP）\n右键 / Shift + F10：图片操作与看图设置\nF：收藏 / 取消收藏\nF2：重命名（保留扩展名）\nDelete：移到回收站（先确认）\nCtrl + C：复制图片文件　Ctrl + Shift + C：复制完整路径\nCtrl + Alt + C：复制图像画面　Ctrl + V：粘贴查看图片\nCtrl + O：打开文件夹　F5：刷新（普通目录亦支持自动监听刷新）\nCtrl + 滚轮：调整图片墙大小　鼠标侧键：大图上下切图\nEsc：取消多选 / 清空搜索 / 返回图片墙　F11：全屏（自动隐藏工具栏）\n\n左侧“图片格式关联”可单独勾选 23 种格式，添加到“打开方式”，再由 Windows 设置完成默认应用选择。移动或更换程序位置后重新保存关联。\n\n超长竖图按总像素预算自适应突破 4096 限制（最高 16384 像素）；GIF / WebP 支持播放、暂停、逐帧、定位和倍速：空格播放/暂停，[ 和 ] 逐帧。显示旋转不会修改原文件。", "清览", MessageBoxButton.OK, MessageBoxImage.Information);
 }
 
 public sealed class UserSettings
@@ -605,6 +696,9 @@ public sealed class UserSettings
     public double? WindowTop { get; set; }
     public bool? WindowMaximized { get; set; }
     public int PreviewBackdrop { get; set; }
+    public bool SingleInstance { get; set; } = true;
+    public bool WheelNavigates { get; set; }
+    public bool ShowFilmstrip { get; set; }
     public List<string> Folders { get; set; } = [];
     public static UserSettings Load()
     { try { return JsonSerializer.Deserialize<UserSettings>(File.ReadAllText(Path.Combine(AppPaths.Root, "settings.json"))) ?? new(); } catch { return new(); } }

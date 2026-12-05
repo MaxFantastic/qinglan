@@ -85,20 +85,31 @@ public static class DecoderWorker
     }
     internal static DecodeReply Decode(DecodeRequest request)
     {
-        if (request.Size < 32 || request.Size > 4096) throw new InvalidDataException("预览尺寸无效");
+        if (request.Size < 32 || request.Size > PreviewService.MaxLongEdge) throw new InvalidDataException("预览尺寸无效");
         var info = new MagickImageInfo(request.Path);
         if ((ulong)info.Width * info.Height > 200_000_000) throw new InvalidDataException("图片超过测试版的 2 亿像素上限");
+        int width = (int)info.Width, height = (int)info.Height;
+        int effectiveSize = request.Size;
+        if (effectiveSize > PreviewService.MaxNormalEdge)
+            effectiveSize = Math.Min(effectiveSize, PreviewService.MaxEdgeForDimensions(width, height));
         var settings = new MagickReadSettings { FrameIndex = 0, FrameCount = 1 };
         // libjpeg can also upscale when given a size hint larger than the source.
         // Use the hint only when it actually saves work on an oversized JPEG.
-        if (info.Width > request.Size * 2 || info.Height > request.Size * 2)
-            settings.SetDefine(MagickFormat.Jpeg, "size", $"{request.Size * 2}x{request.Size * 2}");
+        if (info.Width > effectiveSize * 2 || info.Height > effectiveSize * 2)
+            settings.SetDefine(MagickFormat.Jpeg, "size", $"{effectiveSize * 2}x{effectiveSize * 2}");
         using var image = new MagickImage(request.Path, settings);
-        int width = (int)info.Width, height = (int)info.Height;
         if ((int)image.Orientation is >= 5 and <= 8) (width, height) = (height, width);
         image.AutoOrient();
-        image.Thumbnail(new MagickGeometry((uint)request.Size, (uint)request.Size) { Greater = true });
-        image.ColorSpace = ColorSpace.sRGB;
+        image.Thumbnail(new MagickGeometry((uint)effectiveSize, (uint)effectiveSize) { Greater = true });
+        if (image.GetColorProfile() is { } profile)
+        {
+            try { image.TransformColorSpace(profile, ColorProfiles.SRGB); }
+            catch { image.ColorSpace = ColorSpace.sRGB; }
+        }
+        else
+        {
+            image.ColorSpace = ColorSpace.sRGB;
+        }
         image.Strip();
         image.Format = MagickFormat.Png;
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(request.Output)!);
@@ -194,7 +205,7 @@ internal sealed class DecoderClient : IDisposable
             lock (_gate)
             {
                 _busy = false;
-                if (++_requests >= 8 || (_process is { HasExited: false } && NativeBytes() > 160L * 1024 * 1024)) Stop();
+                if (++_requests >= 24 || (_process is { HasExited: false } && NativeBytes() > 160L * 1024 * 1024)) Stop();
                 if (!_disposed) _idle.Change(1200, Timeout.Infinite);
             }
         }

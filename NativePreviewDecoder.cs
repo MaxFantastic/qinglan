@@ -22,7 +22,7 @@ public static class NativePreviewDecoder
         try
         {
             var request = JsonSerializer.Deserialize<NativePreviewRequest>(Console.ReadLine() ?? "") ?? throw new InvalidDataException();
-            if (request.Size < 32 || request.Size > 4096) throw new InvalidDataException();
+            if (request.Size < 32 || request.Size > PreviewService.MaxLongEdge) throw new InvalidDataException();
             var frame = PreviewService.LoadNative(request.Path, request.Size);
             var bitmap = frame.Bitmap;
             Header(writer, new(true, frame.Width, frame.Height, bitmap.PixelWidth, bitmap.PixelHeight, HasAlpha: frame.HasAlpha)); started = true;
@@ -64,7 +64,7 @@ public static class NativePreviewDecoder
             var header = JsonSerializer.Deserialize<NativePreviewWire>(json) ?? throw new IOException("大图信息为空");
             if (header.TooLarge) throw new ImageTooLargeException();
             if (!header.Ok || header.Width <= 0 || header.Height <= 0 || (long)header.Width * header.Height > 200_000_000 ||
-                header.PixelWidth < 1 || header.PixelHeight < 1 || header.PixelWidth > size || header.PixelHeight > size)
+                header.PixelWidth < 1 || header.PixelHeight < 1 || header.PixelWidth > PreviewService.MaxLongEdge || header.PixelHeight > PreviewService.MaxLongEdge)
                 throw new IOException("正在改用其他方式读取图片");
             int stride = checked(header.PixelWidth * 4);
             var pixels = GC.AllocateUninitializedArray<byte>(checked(stride * header.PixelHeight));

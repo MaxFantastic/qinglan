@@ -118,7 +118,7 @@ public static class AnimationTests
             thread.SetApartmentState(ApartmentState.STA); thread.Start(); thread.Join();
             Check("animation-frame-updates-preserve-zoom-pan-and-rotation", passed, failure?.ToString()); return Task.CompletedTask;
         });
-        File.WriteAllText(Path.Combine(output, "animation-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(output, "animation-test-report.json"), JsonSerializer.Serialize(new { version = "0.7.0", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
     private static bool Match(AnimationClip clip, int frame, int x, int y, byte r, byte g, byte b, byte a)
@@ -147,7 +147,7 @@ public static class AnimationTests
             catch (Exception ex) { passed = false; results.Add(new { file = Path.GetFileName(path), passed = false, error = ex.Message }); }
         }
         passed &= results.Count >= 2;
-        File.WriteAllText(Path.Combine(output, "animation-compatibility-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed = passed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(output, "animation-compatibility-report.json"), JsonSerializer.Serialize(new { version = "0.7.0", allPassed = passed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
         return passed ? 0 : 1;
     }
     private static int Find(byte[] data, byte[] sequence)

@@ -23,6 +23,8 @@ public sealed class ZoomImageView : FrameworkElement
     private static readonly DependencyProperty OpenProgressProperty = DependencyProperty.Register("OpenProgress", typeof(double), typeof(ZoomImageView), new FrameworkPropertyMetadata(1.0, FrameworkPropertyMetadataOptions.AffectsRender));
     private static readonly DependencyProperty DetailProgressProperty = DependencyProperty.Register("DetailProgress", typeof(double), typeof(ZoomImageView), new FrameworkPropertyMetadata(1.0, FrameworkPropertyMetadataOptions.AffectsRender));
     public event Action<double>? ZoomChanged;
+    public event Action<int>? NavigateRequested;
+    public bool WheelNavigates { get; set; }
     internal double ZoomPercent => _scale * 100;
     internal int Rotation => _rotation;
     internal Vector PanOffset => _pan;
@@ -53,7 +55,22 @@ public sealed class ZoomImageView : FrameworkElement
     {
         Focusable = true; ClipToBounds = true;
         SizeChanged += (_, _) => { if (_fit) Fit(); else InvalidateVisual(); };
-        MouseWheel += (_, e) => { Zoom(e.Delta > 0 ? 1.2 : 1 / 1.2, e.GetPosition(this)); e.Handled = true; };
+        MouseWheel += (_, e) =>
+        {
+            if (WheelNavigates && (Keyboard.Modifiers & ModifierKeys.Control) == 0 && e.Delta != 0)
+            {
+                NavigateRequested?.Invoke(e.Delta > 0 ? -1 : 1);
+                e.Handled = true;
+                return;
+            }
+            Zoom(e.Delta > 0 ? 1.2 : 1 / 1.2, e.GetPosition(this));
+            e.Handled = true;
+        };
+        MouseDown += (_, e) =>
+        {
+            if (e.ChangedButton == MouseButton.XButton1) { NavigateRequested?.Invoke(-1); e.Handled = true; }
+            else if (e.ChangedButton == MouseButton.XButton2) { NavigateRequested?.Invoke(1); e.Handled = true; }
+        };
         MouseLeftButtonDown += (_, e) =>
         {
             FinishOpen(); Focus();
@@ -84,7 +101,7 @@ public sealed class ZoomImageView : FrameworkElement
         if (old != null && old != image && SystemParameters.ClientAreaAnimation)
         {
             _previousImage = old; SetValue(DetailProgressProperty, 1.0);
-            var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(120)) { FillBehavior = FillBehavior.Stop };
+            var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(65)) { FillBehavior = FillBehavior.Stop };
             fade.Completed += (_, _) => { if (version == _detailVersion) { _previousImage = null; InvalidateVisual(); } };
             BeginAnimation(DetailProgressProperty, fade);
         }
@@ -133,7 +150,13 @@ public sealed class ZoomImageView : FrameworkElement
         CanvasBackdrop.Dark => null,
         _ => _hasAlpha ? CheckerboardBrush : null
     };
-    private void Update() { InvalidateVisual(); ZoomChanged?.Invoke(_image == null ? 0 : _scale * 100); ViewChanged?.Invoke(); }
+    private void Update()
+    {
+        RenderOptions.SetBitmapScalingMode(this, _scale >= 3.0 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
+        InvalidateVisual();
+        ZoomChanged?.Invoke(_image == null ? 0 : _scale * 100);
+        ViewChanged?.Invoke();
+    }
     protected override void OnRender(DrawingContext dc)
     {
         dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, ActualWidth, ActualHeight));

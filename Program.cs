@@ -36,7 +36,19 @@ public static class Program
         string? initial;
         try { initial = StartupArguments.InitialPath(args); }
         catch (Exception ex) { MessageBox.Show(ex.Message, "清览", MessageBoxButton.OK, MessageBoxImage.Information); return 1; }
-        app.Run(new MainWindow(initial));
-        return 0;
+        _ = Task.Run(ArchiveLibrary.CleanupStaleSessions);
+        SingleInstanceHost? instanceHost = null;
+        if (!StartupArguments.ForceNewWindow(args) && UserSettings.Load().SingleInstance)
+        {
+            string pipe = SingleInstanceHost.PipeNameFor(AppPaths.Root);
+            instanceHost = SingleInstanceHost.TryAcquirePrimary(pipe);
+            if (instanceHost == null && SingleInstanceHost.TryForward(pipe, initial)) return 0;
+        }
+        try
+        {
+            app.Run(new MainWindow(initial, instanceHost));
+            return 0;
+        }
+        finally { instanceHost?.Dispose(); }
     }
 }

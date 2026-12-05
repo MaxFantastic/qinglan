@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using ImageMagick;
@@ -108,7 +109,29 @@ public static class LibraryTests
             await ShellFiles.RestoreFixtureAsync(recycled, source);
             Check("native-recycle-fixture-restored", File.Exists(source) && Hash(source) == hash);
         });
-        File.WriteAllText(Path.Combine(output, "library-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
+        await Case("archive-zip-viewing", () =>
+        {
+            string zipPath = Path.Combine(root, "comic.cbz");
+            using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+            {
+                string tmpImg1 = Path.Combine(root, "z10.png"); Image(tmpImg1);
+                string tmpImg2 = Path.Combine(root, "z2.png"); Image(tmpImg2);
+                zip.CreateEntryFromFile(tmpImg1, "Ch1/10.png");
+                zip.CreateEntryFromFile(tmpImg2, "Ch1/2.png");
+                zip.CreateEntryFromFile(tmpImg2, "__MACOSX/._2.png");
+                var txt = zip.CreateEntry("readme.txt");
+                using var w = new StreamWriter(txt.Open()); w.Write("ignored");
+            }
+            string extractDir;
+            using (var session = ArchiveLibrary.Open(zipPath))
+            {
+                extractDir = session.ExtractRoot;
+                Check("archive-extracts-sorted-images-only", session.Items.Count == 2 && session.Items[0].Name == "2.png" && session.Items[1].Name == "10.png" && Directory.Exists(extractDir));
+            }
+            Check("archive-dispose-cleans-temp-dir", !Directory.Exists(extractDir));
+            return Task.CompletedTask;
+        });
+        File.WriteAllText(Path.Combine(output, "library-test-report.json"), JsonSerializer.Serialize(new { version = "0.7.0", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
 }
