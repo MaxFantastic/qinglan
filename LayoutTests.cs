@@ -51,9 +51,13 @@ public static class LayoutTests
                     var tools = Bounds((Border)window.FindName("PreviewTools"));
                     Check($"preview-tools-fit-window-{width}", tools.Left >= 0 && tools.Right <= width);
                     var info = (Border)window.FindName("InfoPanel"); info.Visibility = Visibility.Visible;
+                    ((FrameworkElement)window.FindName("ExifSection")).Visibility = Visibility.Visible;
+                    ((FrameworkElement)window.FindName("InfoCameraRow")).Visibility = Visibility.Visible;
+                    ((TextBlock)window.FindName("InfoCamera")).Text = "Nikon Z8";
                     root.Measure(new Size(width, 800)); root.Arrange(new Rect(0, 0, width, 800)); root.UpdateLayout();
                     var zoom = Bounds((ZoomImageView)window.FindName("ZoomView")); var infoBounds = Bounds(info);
                     Check($"info-panel-keeps-image-space-{width}", zoom.Width >= 600 && zoom.Right <= infoBounds.Left && infoBounds.Right <= width);
+                    ((FrameworkElement)window.FindName("ExifSection")).Visibility = Visibility.Collapsed;
                     info.Visibility = Visibility.Collapsed;
                     var animation = (Border)window.FindName("AnimationBar"); animation.Visibility = Visibility.Visible;
                     ((TextBlock)window.FindName("AnimationFrameText")).Text = "600 / 600 帧";
@@ -75,7 +79,7 @@ public static class LayoutTests
             finally { window.Close(); }
         }
         catch (Exception ex) { results.Add(new { test = "view-layout", passed = false, error = ex.ToString() }); allPassed = false; }
-        File.WriteAllText(Path.Combine(output, "layout-test-report.json"), JsonSerializer.Serialize(new { version = "0.5.1", allPassed, tests = results, scope = "仅在内存中构造和测量本程序界面，未显示窗口；不能替代实际桌面交互验收。" }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(output, "layout-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, tests = results, scope = "仅在内存中构造和测量本程序界面，未显示窗口；不能替代实际桌面交互验收。" }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
 }

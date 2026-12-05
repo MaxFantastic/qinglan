@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using ImageMagick;
 
 namespace Qinglan;
 
@@ -58,10 +59,55 @@ public static class PresentationTests
             view.UpgradeImage(bitmap, 4000, 3000);
             Check("detail-upgrade-keeps-actual-size", Math.Abs(view.ZoomPercent - 100) < .001 && view.Rotation == 90 && !view.IsOpening);
             view.Fit(); Check("fit-after-actual-size", view.ZoomPercent < 100 && view.ZoomPercent > 0 && view.Rotation == 90);
-            view.SetImage(bitmap, 3000, 2000); Check("navigation-resets-view-without-open-animation", view.Rotation == 0 && !view.IsOpening && view.ZoomPercent < 100);
+            view.RotateCounterClockwise(); Check("rotate-ccw-returns-to-zero", view.Rotation == 0);
+            view.RotateCounterClockwise(); Check("rotate-ccw-wraps-to-270", view.Rotation == 270);
+            view.SetImage(bitmap, 3000, 2000, hasAlpha: true);
+            Check("navigation-resets-view-without-open-animation", view.Rotation == 0 && !view.IsOpening && view.ZoomPercent < 100 && view.ImageHasAlpha);
+            view.Backdrop = CanvasBackdrop.Light;
+            Check("canvas-backdrop-property-updates", view.Backdrop == CanvasBackdrop.Light);
+            Check("next-index-after-removal-middle-last-empty",
+                GalleryPresentation.NextIndexAfterRemoval(1, 3) == 1 &&
+                GalleryPresentation.NextIndexAfterRemoval(2, 2) == 1 &&
+                GalleryPresentation.NextIndexAfterRemoval(0, 0) == -1);
+            var screen = new Rect(0, 0, 1920, 1080); var work = new Rect(0, 0, 1920, 1040);
+            var validBounds = WindowPlacement.ComputeBounds(new UserSettings { WindowWidth = 1100, WindowHeight = 760, WindowLeft = 100, WindowTop = 80, WindowMaximized = true }, screen, work, 980, 650);
+            Check("window-placement-restores-valid-bounds", validBounds.Width == 1100 && validBounds.Height == 760 && validBounds.Left == 100 && validBounds.Top == 80 && validBounds.Maximized);
+            var offscreenBounds = WindowPlacement.ComputeBounds(new UserSettings { WindowWidth = 5000, WindowHeight = 400, WindowLeft = 2600, WindowTop = 100 }, screen, work, 980, 650);
+            Check("window-placement-clamps-size-and-drops-offscreen-position", offscreenBounds.Width == 1920 && offscreenBounds.Height == 650 && offscreenBounds.Left == null && offscreenBounds.Top == null);
+
+            string exifJpg = Path.Combine(output, "exif-sample.jpg");
+            using (var sample = new MagickImage(MagickColors.SteelBlue, 64, 48))
+            {
+                var exif = new ExifProfile();
+                exif.SetValue(ExifTag.Make, "Nikon");
+                exif.SetValue(ExifTag.Model, "Nikon Z8");
+                exif.SetValue(ExifTag.LensModel, "NIKKOR Z 50mm f/1.2 S");
+                exif.SetValue(ExifTag.DateTimeOriginal, "2026:10:01 16:45:30");
+                exif.SetValue(ExifTag.FocalLength, new Rational(50, 1));
+                exif.SetValue(ExifTag.FNumber, new Rational(18, 10));
+                exif.SetValue(ExifTag.ExposureTime, new Rational(1, 250));
+                exif.SetValue(ExifTag.ISOSpeedRatings, new ushort[] { 200 });
+                exif.SetValue(ExifTag.GPSLatitudeRef, "N");
+                exif.SetValue(ExifTag.GPSLatitude, new[] { new Rational(31, 1), new Rational(18, 1), new Rational(0, 1) });
+                exif.SetValue(ExifTag.GPSLongitudeRef, "E");
+                exif.SetValue(ExifTag.GPSLongitude, new[] { new Rational(120, 1), new Rational(37, 1), new Rational(0, 1) });
+                sample.SetProfile(exif);
+                sample.Write(exifJpg);
+            }
+            var exifInfo = PhotoMetadataReader.Read(exifJpg);
+            Check("exif-reader-extracts-camera-lens-exposure-time-gps",
+                exifInfo.DateTaken == "2026/10/01 16:45:30" &&
+                exifInfo.Camera == "Nikon Z8" &&
+                exifInfo.Lens == "NIKKOR Z 50mm f/1.2 S" &&
+                exifInfo.Exposure == "50mm · f/1.8 · 1/250s · ISO 200" &&
+                exifInfo.Gps != null && exifInfo.Gps.Contains("31.3000° N") && exifInfo.Gps.Contains("120.6167° E"));
+            string plainPng = Path.Combine(output, "plain-sample.png");
+            using (var sample = new MagickImage(MagickColors.White, 32, 32)) sample.Write(plainPng);
+            var plainInfo = PhotoMetadataReader.Read(plainPng);
+            Check("exif-reader-handles-no-exif-cleanly", plainInfo.Camera == null && plainInfo.Exposure == null && plainInfo.DateTaken == null);
         }
         catch (Exception ex) { results.Add(new { test = "presentation-regression", passed = false, error = ex.ToString() }); allPassed = false; }
-        File.WriteAllText(Path.Combine(output, "presentation-test-report.json"), JsonSerializer.Serialize(new { version = "0.5.1", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(output, "presentation-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
 }

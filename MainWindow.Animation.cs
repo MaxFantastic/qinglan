@@ -56,7 +56,8 @@ public partial class MainWindow
             AnimationBar.Visibility = Visibility.Visible;
             item.Width = clip.Info.OriginalWidth; item.Height = clip.Info.OriginalHeight;
             UpdateInfoPanel(item);
-            ZoomView.UpgradeImage(clip.Frames[0], item.Width, item.Height);
+            bool hasAlpha = PreviewService.DetectTransparency(clip.Frames[0], item.Path);
+            ZoomView.UpgradeImage(clip.Frames[0], item.Width, item.Height, hasAlpha);
             string size = clip.Info.Width < item.Width || clip.Info.Height < item.Height ? $" · 播放预览 {clip.Info.Width}×{clip.Info.Height}" : "";
             PreviewDetail.Text = $"{item.Width:N0} × {item.Height:N0} · {item.Extension} 动图 · {clip.Frames.Length:N0} 帧{size}";
             _animationClock.Play(AnimationNow);

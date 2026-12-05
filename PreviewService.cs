@@ -5,7 +5,7 @@ using System.Windows.Media.Imaging;
 
 namespace Qinglan;
 
-public sealed record PreviewFrame(BitmapSource Bitmap, int Width, int Height, string Decoder);
+public sealed record PreviewFrame(BitmapSource Bitmap, int Width, int Height, string Decoder, bool HasAlpha = false);
 
 // Full previews have their own pipeline; gallery requests never occupy its workers.
 public sealed class PreviewService : IDisposable
@@ -98,7 +98,8 @@ public sealed class PreviewService : IDisposable
                 var decoded = await _fallback.DecodeAsync(item, size, token).ConfigureAwait(false);
                 if (!decoded.Ok || decoded.Output == null) throw new IOException(decoded.Error ?? "暂时无法预览此图片");
                 var bitmap = await Task.Run(() => ImageService.LoadBitmap(decoded.Output), token).ConfigureAwait(false);
-                frame = new(bitmap, decoded.Width, decoded.Height, "Magick");
+                bool hasAlpha = await Task.Run(() => DetectTransparency(bitmap, item.Path), token).ConfigureAwait(false);
+                frame = new(bitmap, decoded.Width, decoded.Height, "Magick", hasAlpha);
             }
             token.ThrowIfCancellationRequested();
             lock (_gate)
@@ -132,6 +133,87 @@ public sealed class PreviewService : IDisposable
     }
     private void Remove(LinkedListNode<CacheEntry> node) { _cache.Remove(node.Value.Key); _order.Remove(node); _bytes -= node.Value.Bytes; }
     public void Clear() { lock (_gate) { _cache.Clear(); _order.Clear(); _bytes = 0; } }
+    public void Remove(PhotoItem item)
+    {
+        lock (_gate)
+        {
+            string file = FileKey(item);
+            var node = _order.First;
+            while (node != null)
+            {
+                var next = node.Next;
+                if (node.Value.File == file) Remove(node);
+                node = next;
+            }
+        }
+    }
+    internal static bool DetectTransparency(byte[] bgraPixels, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || bgraPixels.Length < 4) return false;
+        int totalPixels = Math.Min(width * height, bgraPixels.Length / 4);
+        if (totalPixels <= 0) return false;
+
+        // Check corners and center first for a quick hit on transparent-background assets.
+        int[] probes = [0, (width - 1) * 4, ((height - 1) * width) * 4, (totalPixels - 1) * 4, ((height / 2) * width + width / 2) * 4];
+        foreach (int offset in probes)
+        {
+            if (offset >= 0 && offset + 3 < bgraPixels.Length && bgraPixels[offset + 3] < 250)
+                return true;
+        }
+
+        int step = Math.Max(1, totalPixels / 32768);
+        for (int p = 0; p < totalPixels; p += step)
+        {
+            if (bgraPixels[p * 4 + 3] < 250) return true;
+        }
+        return false;
+    }
+    internal static bool DetectTransparency(BitmapSource bitmap, string? path = null)
+    {
+        if (path != null)
+        {
+            string ext = Path.GetExtension(path);
+            if (ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".jfif", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        if (bitmap.Format == PixelFormats.Bgr32 || bitmap.Format == PixelFormats.Bgr24 ||
+            bitmap.Format == PixelFormats.Rgb24 || bitmap.Format == PixelFormats.Gray8 ||
+            bitmap.Format == PixelFormats.Gray16 || bitmap.Format == PixelFormats.BlackWhite)
+            return false;
+
+        var source = bitmap.Format == PixelFormats.Pbgra32 || bitmap.Format == PixelFormats.Bgra32
+            ? bitmap
+            : new FormatConvertedBitmap(bitmap, PixelFormats.Pbgra32, null, 0);
+
+        int w = source.PixelWidth, h = source.PixelHeight;
+        if (w <= 0 || h <= 0) return false;
+
+        // Sample rows without allocating an entire full-frame managed buffer for huge bitmaps.
+        int rowStep = Math.Max(1, h / 128);
+        int colStep = Math.Max(1, w / 256);
+        byte[] row = new byte[w * 4];
+        for (int y = 0; y < h; y += rowStep)
+        {
+            source.CopyPixels(new System.Windows.Int32Rect(0, y, w, 1), row, row.Length, 0);
+            for (int x = 0; x < w; x += colStep)
+            {
+                if (row[x * 4 + 3] < 250) return true;
+            }
+        }
+        if (h > 1)
+        {
+            source.CopyPixels(new System.Windows.Int32Rect(0, h - 1, w, 1), row, row.Length, 0);
+            for (int x = 0; x < w; x += colStep)
+            {
+                if (row[x * 4 + 3] < 250) return true;
+            }
+        }
+        return false;
+    }
     internal static PreviewFrame LoadNative(string path, int size = DefaultEdge, long nonJpegPixelLimit = 200_000_000)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -182,10 +264,32 @@ public sealed class PreviewService : IDisposable
         {
             // A short-lived native transfer buffer avoids retaining large managed arrays on the LOH.
             source.CopyPixels(System.Windows.Int32Rect.Empty, pixels, count, stride);
+            bool hasAlpha = DetectNativeTransparency(pixels, source.PixelWidth, source.PixelHeight, path);
             var detached = BitmapSource.Create(source.PixelWidth, source.PixelHeight, 96, 96, PixelFormats.Pbgra32, null, pixels, count, stride);
-            detached.Freeze(); return new(detached, width, height, "Windows WIC");
+            detached.Freeze(); return new(detached, width, height, "Windows WIC", hasAlpha);
         }
         finally { Marshal.FreeHGlobal(pixels); }
+    }
+    private static bool DetectNativeTransparency(IntPtr pixels, int width, int height, string? path)
+    {
+        if (path != null)
+        {
+            string ext = Path.GetExtension(path);
+            if (ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".jfif", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        int total = width * height;
+        if (total <= 0) return false;
+        int step = Math.Max(1, total / 32768);
+        for (int p = 0; p < total; p += step)
+        {
+            if (Marshal.ReadByte(pixels, p * 4 + 3) < 250) return true;
+        }
+        int last = (total - 1) * 4 + 3;
+        return last >= 3 && Marshal.ReadByte(pixels, last) < 250;
     }
     public void Dispose()
     {

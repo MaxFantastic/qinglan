@@ -25,6 +25,8 @@ public sealed class AssociationDialog : Window
         WindowStartupLocation = WindowStartupLocation.CenterOwner; FontFamily = owner.FontFamily; FontSize = 13;
         Resources.MergedDictionaries.Add(owner.Resources);
         SetResourceReference(BackgroundProperty, "PageBrush"); SetResourceReference(ForegroundProperty, "InkBrush");
+        bool isDark = owner.Resources["PageBrush"] is SolidColorBrush b && b.Color.R < 64;
+        WindowChromeHelper.AttachDarkTitleBar(this, () => isDark);
         _executable = Environment.ProcessPath ?? throw new IOException("无法确定当前清览程序的位置。");
         var root = new Grid { Margin = new Thickness(26) }; Content = root;
         root.RowDefinitions.Add(new() { Height = GridLength.Auto }); root.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); root.RowDefinitions.Add(new() { Height = GridLength.Auto });

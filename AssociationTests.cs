@@ -100,7 +100,7 @@ public static class AssociationTests
             try { Registry.CurrentUser.DeleteSubKeyTree(testKey, false); }
             catch (Exception ex) { results.Add(new { test = "cleanup-private-registry-fixture", passed = false, error = ex.Message }); allPassed = false; }
         }
-        File.WriteAllText(Path.Combine(output, "association-test-report.json"), JsonSerializer.Serialize(new { version = "0.5.1", allPassed, scope = "注册写入和故障回滚仅使用当前用户下 GUID 隔离的测试注册表子树，完成后移除。未改变真实图片格式的候选应用或用户默认选择；界面只在内存构造和测量。", tests = results }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(output, "association-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, scope = "注册写入和故障回滚仅使用当前用户下 GUID 隔离的测试注册表子树，完成后移除。未改变真实图片格式的候选应用或用户默认选择；界面只在内存构造和测量。", tests = results }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
     private static object? Value(RegistryKey root, string path, string name) { using var key = root.OpenSubKey(path); return key?.GetValue(name); }

@@ -8,7 +8,7 @@ using System.Windows.Media.Imaging;
 namespace Qinglan;
 
 internal sealed record NativePreviewRequest(string Path, int Size);
-internal sealed record NativePreviewWire(bool Ok, int Width = 0, int Height = 0, int PixelWidth = 0, int PixelHeight = 0, bool TooLarge = false);
+internal sealed record NativePreviewWire(bool Ok, int Width = 0, int Height = 0, int PixelWidth = 0, int PixelHeight = 0, bool TooLarge = false, bool HasAlpha = false);
 
 // One decode per process: WIC source/cache allocations cannot accumulate in the viewer.
 public static class NativePreviewDecoder
@@ -25,7 +25,7 @@ public static class NativePreviewDecoder
             if (request.Size < 32 || request.Size > 4096) throw new InvalidDataException();
             var frame = PreviewService.LoadNative(request.Path, request.Size);
             var bitmap = frame.Bitmap;
-            Header(writer, new(true, frame.Width, frame.Height, bitmap.PixelWidth, bitmap.PixelHeight)); started = true;
+            Header(writer, new(true, frame.Width, frame.Height, bitmap.PixelWidth, bitmap.PixelHeight, HasAlpha: frame.HasAlpha)); started = true;
             int stride = checked(bitmap.PixelWidth * 4);
             var pixels = GC.AllocateUninitializedArray<byte>(checked(stride * bitmap.PixelHeight));
             bitmap.CopyPixels(pixels, stride, 0); writer.Write(pixels); writer.Flush(); return 0;
@@ -73,7 +73,7 @@ public static class NativePreviewDecoder
             if (process.ExitCode != 0) throw new IOException("大图像素没有完整读取");
             readToken.ThrowIfCancellationRequested();
             var bitmap = BitmapSource.Create(header.PixelWidth, header.PixelHeight, 96, 96, PixelFormats.Pbgra32, null, pixels, stride); bitmap.Freeze();
-            return new(bitmap, header.Width, header.Height, "Windows WIC");
+            return new(bitmap, header.Width, header.Height, "Windows WIC", header.HasAlpha);
         }
         catch (Exception ex) when (token.IsCancellationRequested && ex is OperationCanceledException or IOException or InvalidOperationException)
         { throw new OperationCanceledException(token); }

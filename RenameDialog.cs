@@ -13,6 +13,8 @@ public sealed class RenameDialog : Window
         Owner = owner; Title = "重命名图片"; Width = 460; SizeToContent = SizeToContent.Height; ResizeMode = ResizeMode.NoResize;
         WindowStartupLocation = WindowStartupLocation.CenterOwner; FontFamily = owner.FontFamily; FontSize = 13;
         Background = (Brush)owner.Resources["SurfaceBrush"]; Foreground = (Brush)owner.Resources["InkBrush"];
+        bool isDark = owner.Resources["PageBrush"] is SolidColorBrush b && b.Color.R < 64;
+        WindowChromeHelper.AttachDarkTitleBar(this, () => isDark);
         var panel = new StackPanel { Margin = new Thickness(24) }; Content = panel;
         panel.Children.Add(new TextBlock { Text = "重命名图片", FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 18) });
         panel.Children.Add(new TextBlock { Text = "图片名称", Margin = new Thickness(0, 0, 0, 7) });

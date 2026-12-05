@@ -95,7 +95,7 @@ public static class ThumbnailTests
             Check("visible-tiles-run-before-offscreen-prefetch", ThumbnailWorkSet.Prioritize(entries, 100, 200).Select(e => e.Index).SequenceEqual(new[] { 2, 3, 4, 1 }));
         }
         catch (Exception ex) { allPassed = false; results.Add(new { test = "thumbnail-suite", passed = false, error = ex.ToString() }); }
-        File.WriteAllText(Path.Combine(folder, "thumbnail-test-report.json"), JsonSerializer.Serialize(new { version = "0.5.1", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(folder, "thumbnail-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
     private static byte[] Pixel(BitmapSource bitmap, double x, double y)

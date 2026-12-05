@@ -108,7 +108,7 @@ public static class LibraryTests
             await ShellFiles.RestoreFixtureAsync(recycled, source);
             Check("native-recycle-fixture-restored", File.Exists(source) && Hash(source) == hash);
         });
-        File.WriteAllText(Path.Combine(output, "library-test-report.json"), JsonSerializer.Serialize(new { version = "0.5.1", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(output, "library-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, tests = results }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
 }

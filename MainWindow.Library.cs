@@ -17,6 +17,7 @@ public partial class MainWindow
     private readonly FavoriteStore _favorites = new();
     private bool _favoritesView, _isLoading, _fileOperationBusy;
     private string _scanNotes = "";
+    private System.Windows.Media.Imaging.BitmapSource? _clipboardImage;
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(4) };
     private void InitializeLibraryFeatures()
     {
@@ -28,7 +29,8 @@ public partial class MainWindow
         UpdateLibraryNavigation();
     }
     private PhotoItem? CurrentPhoto => Preview.Visibility == Visibility.Visible
-        ? _visible.ElementAtOrDefault(_previewIndex) : _visible.ElementAtOrDefault(Wall.SelectedIndex);
+        ? (_clipboardImage != null ? null : _visible.ElementAtOrDefault(_previewIndex))
+        : _visible.ElementAtOrDefault(Wall.SelectedIndex);
     private void ShowToast(string message)
     { if (_closed) return; ToastText.Text = message; Toast.Visibility = Visibility.Visible; _toastTimer.Stop(); _toastTimer.Start(); }
     private void SetLoading(bool value)
@@ -155,13 +157,31 @@ public partial class MainWindow
         {
             bool added = _favorites.Toggle(item.Path); item.IsFavorite = added;
             UpdateLibraryNavigation(); UpdateFavoriteButton(item); Wall.InvalidateVisual(); ShowToast(added ? "已收藏" : "已取消收藏");
-            if (_favoritesView && !added) await ReloadLibraryAsync();
+            if (_favoritesView && !added) await RemovePhotoInPlaceAsync(item);
         }
         catch (Exception ex) { ShowToast("收藏未保存：" + ex.Message); }
     }
     private async void Favorite_Click(object sender, RoutedEventArgs e) => await ToggleFavoriteAsync(CurrentPhoto);
-    private void More_Click(object sender, RoutedEventArgs e) { if (CurrentPhoto is { } item) OpenPhotoMenu(item, (UIElement)sender, false); }
+    private void More_Click(object sender, RoutedEventArgs e)
+    {
+        if (_clipboardImage != null) OpenClipboardMenu((UIElement)sender);
+        else if (CurrentPhoto is { } item) OpenPhotoMenu(item, (UIElement)sender, false);
+    }
     private void Info_Click(object sender, RoutedEventArgs e) => ToggleInfoPanel();
+    private void OpenClipboardMenu(UIElement target)
+    {
+        if (_clipboardImage == null) return;
+        var menu = new ContextMenu { PlacementTarget = target, Placement = PlacementMode.Bottom, Background = (Brush)Resources["SurfaceBrush"], Foreground = (Brush)Resources["InkBrush"], FontFamily = FontFamily, FontSize = 13 };
+        void Add(string name, string shortcut, Action action)
+        {
+            var entry = new MenuItem { Header = name, InputGestureText = shortcut, Background = menu.Background, Foreground = menu.Foreground };
+            entry.Click += (_, _) => action(); menu.Items.Add(entry);
+        }
+        Add("保存图片…", "Ctrl+S", SaveClipboardImage);
+        Add("复制图像画面", "Ctrl+C", () => _ = CopyPhotoImageAsync(null));
+        Add("图片信息", "I", ToggleInfoPanel);
+        menu.IsOpen = true;
+    }
     private void OpenPhotoMenu(PhotoItem item, UIElement target, bool atMouse)
     {
         if (_isLoading || _fileOperationBusy) return;
@@ -178,6 +198,7 @@ public partial class MainWindow
         Add("复制到文件夹…", "", () => _ = TransferPhotoAsync(item, false));
         Add("移动到文件夹…", "", () => _ = TransferPhotoAsync(item, true));
         Add("复制图片文件", "Ctrl+C", () => CopyPhoto(item, false));
+        Add("复制图像画面", "Ctrl+Alt+C", () => _ = CopyPhotoImageAsync(item));
         Add("复制完整路径", "Ctrl+Shift+C", () => CopyPhoto(item, true));
         Add("在资源管理器中显示", "", () => { try { ShellFiles.Reveal(item.Path); } catch (Exception ex) { ShowToast(ex.Message); } });
         Add("图片信息", "Alt+Enter", () => ShowPhotoInfo(item));
@@ -197,9 +218,33 @@ public partial class MainWindow
     }
     private void ShowPhotoInfo(PhotoItem item)
     {
-        var dialog = new Window { Owner = this, Title = "图片信息", Width = 530, Height = 400, MinWidth = 420, WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = (Brush)Resources["SurfaceBrush"], Foreground = (Brush)Resources["InkBrush"], FontFamily = FontFamily, FontSize = 13 };
-        string text = $"{item.Name}\n\n位置\n{item.Path}\n\n尺寸：{(item.Width > 0 ? $"{item.Width:N0} × {item.Height:N0} 像素" : "尚未读取")}\n格式：{item.Extension}\n大小：{PhotoFiles.SizeText(item.Length)}（{item.Length:N0} 字节）\n修改时间：{item.Modified.ToLocalTime():yyyy-MM-dd HH:mm:ss}\n收藏：{(_favorites.Contains(item.Path) ? "已收藏" : "未收藏")}";
-        dialog.Content = new TextBox { Text = text, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, Background = dialog.Background, Foreground = dialog.Foreground, BorderThickness = new Thickness(0), Margin = new Thickness(24), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var dialog = new Window { Owner = this, Title = "图片信息", Width = 540, Height = 450, MinWidth = 420, WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = (Brush)Resources["SurfaceBrush"], Foreground = (Brush)Resources["InkBrush"], FontFamily = FontFamily, FontSize = 13 };
+        WindowChromeHelper.AttachDarkTitleBar(dialog, () => _dark);
+        var exif = PhotoMetadataReader.Read(item.Path);
+        var lines = new List<string>
+        {
+            item.Name,
+            "",
+            "位置",
+            item.Path,
+            "",
+            $"尺寸：{(item.Width > 0 ? $"{item.Width:N0} × {item.Height:N0} 像素" : "尚未读取")}",
+            $"格式：{item.Extension}",
+            $"大小：{PhotoFiles.SizeText(item.Length)}（{item.Length:N0} 字节）",
+            $"修改时间：{item.Modified.ToLocalTime():yyyy-MM-dd HH:mm:ss}",
+            $"收藏：{(_favorites.Contains(item.Path) ? "已收藏" : "未收藏")}"
+        };
+        if (exif.HasAny)
+        {
+            lines.Add("");
+            if (exif.DateTaken != null) lines.Add($"拍摄时间：{exif.DateTaken}");
+            if (exif.Camera != null) lines.Add($"相机：{exif.Camera}");
+            if (exif.Lens != null) lines.Add($"镜头：{exif.Lens}");
+            if (exif.Exposure != null) lines.Add($"拍摄参数：{exif.Exposure}");
+            if (exif.ColorProfile != null) lines.Add($"色彩配置：{exif.ColorProfile}");
+            if (exif.Gps != null) lines.Add($"拍摄位置：{exif.Gps}");
+        }
+        dialog.Content = new TextBox { Text = string.Join("\n", lines), IsReadOnly = true, TextWrapping = TextWrapping.Wrap, Background = dialog.Background, Foreground = dialog.Foreground, BorderThickness = new Thickness(0), Margin = new Thickness(24), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         dialog.PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { dialog.Close(); e.Handled = true; } };
         dialog.ShowDialog();
     }
@@ -207,14 +252,17 @@ public partial class MainWindow
     {
         if (_fileOperationBusy || _isLoading) return;
         var dialog = new RenameDialog(this, item); if (dialog.ShowDialog() != true) return;
-        await MutatePhotoAsync(item, "正在重命名…", async () => await Task.Run(() => PhotoFiles.Rename(item.Path, dialog.Stem)), true, "已重命名");
+        var result = await MutatePhotoAsync(item, "正在重命名…", async () => await Task.Run(() => PhotoFiles.Rename(item.Path, dialog.Stem)), true, "已重命名", reloadOnSuccess: false);
+        if (result.Changed && result.Target != null) await ReplacePhotoInPlaceAsync(item, result.Target);
     }
     private async Task TransferPhotoAsync(PhotoItem item, bool move)
     {
         if (_fileOperationBusy || _isLoading) return;
         var dialog = new OpenFolderDialog { Title = move ? "选择移动到的文件夹" : "选择复制到的文件夹", InitialDirectory = Path.GetDirectoryName(item.Path)!, Multiselect = false };
         if (dialog.ShowDialog(this) != true) return;
-        await MutatePhotoAsync(item, move ? "正在移动图片…" : "正在复制图片…", async () => await PhotoFiles.TransferAsync(item.Path, dialog.FolderName, move), move, move ? "已移动图片" : "已复制图片");
+        bool inScope = IsFolderInCurrentView(dialog.FolderName);
+        var result = await MutatePhotoAsync(item, move ? "正在移动图片…" : "正在复制图片…", async () => await PhotoFiles.TransferAsync(item.Path, dialog.FolderName, move), move, move ? "已移动图片" : "已复制图片", reloadOnSuccess: inScope);
+        if (result.Changed && move && !inScope) await RemovePhotoInPlaceAsync(item);
     }
     private async Task RecyclePhotoAsync(PhotoItem item)
     {
@@ -222,22 +270,108 @@ public partial class MainWindow
         try { PhotoFiles.RequireRecyclableFile(item.Path); } catch (Exception ex) { ShowToast(ex.Message); return; }
         if (MessageBox.Show(this, $"将这张图片移到 Windows 回收站？\n\n{item.Name}\n{item.Path}\n\n成功后可在回收站中恢复。", "移到回收站", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         var owner = new WindowInteropHelper(this).Handle;
-        await MutatePhotoAsync(item, "正在移到回收站…", async () =>
+        var result = await MutatePhotoAsync(item, "正在移到回收站…", async () =>
         {
             await ShellFiles.RecycleAsync(item.Path, owner); return null;
-        }, true, "已移到回收站，可在 Windows 回收站中恢复");
+        }, true, "已移到回收站，可在 Windows 回收站中恢复", reloadOnSuccess: false);
+        if (result.Changed) await RemovePhotoInPlaceAsync(item);
     }
-    private async Task MutatePhotoAsync(PhotoItem item, string pending, Func<Task<string?>> operation, bool relocateFavorite, string done)
+    private bool IsFolderInCurrentView(string destinationFolder)
     {
-        if (_fileOperationBusy || _isLoading) return;
+        if (_favoritesView) return true;
+        if (_folder == null) return false;
+        string root = Path.GetFullPath(_folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string dest = Path.GetFullPath(destinationFolder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (root.Equals(dest, StringComparison.OrdinalIgnoreCase)) return true;
+        return RecursiveBox.IsChecked == true && dest.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+    private async Task RemovePhotoInPlaceAsync(PhotoItem item)
+    {
+        int oldVisibleIndex = _visible.FindIndex(p => p.Path.Equals(item.Path, StringComparison.OrdinalIgnoreCase));
+        _all.RemoveAll(p => p.Path.Equals(item.Path, StringComparison.OrdinalIgnoreCase));
+        _visible.RemoveAll(p => p.Path.Equals(item.Path, StringComparison.OrdinalIgnoreCase));
+        Wall.Images.Remove(item.Path);
+        _previews.Remove(item);
+        Wall.Items = _visible;
+
+        FolderText.Text = _favoritesView
+            ? $"{_all.Count:N0} 项 · 共 {_favorites.Count:N0} 个收藏记录"
+            : $"{_all.Count:N0} 项 · {_folder}";
+        EmptyState.Visibility = _visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        EmptyTitle.Text = _all.Count == 0 ? (_favoritesView ? "还没有可显示的收藏" : "这个文件夹里还没有图片") : "没有匹配的图片";
+        EmptyDescription.Text = _all.Count == 0 ? (_favoritesView ? "把喜欢的照片收藏在一起。暂时离线的记录会保留。" : "打开其他文件夹，或在筛选中包含子文件夹。") : "试试其他名称，或清除格式与搜索筛选。";
+        EmptyOpenButton.Visibility = _all.Count == 0 && !_favoritesView ? Visibility.Visible : Visibility.Collapsed;
+        UpdateStatus();
+
+        if (Preview.Visibility == Visibility.Visible && _clipboardImage == null)
+        {
+            if (_visible.Count == 0) { BackToGallery(); return; }
+            int next = GalleryPresentation.NextIndexAfterRemoval(oldVisibleIndex >= 0 ? oldVisibleIndex : _previewIndex, _visible.Count);
+            _previewIndex = -1;
+            await OpenPreviewAsync(next, fromGallery: false);
+            return;
+        }
+
+        int selected = GalleryPresentation.NextIndexAfterRemoval(oldVisibleIndex, _visible.Count);
+        Reflow();
+        Wall.Select(selected);
+        RequestThumbnails();
+    }
+    private Task ReplacePhotoInPlaceAsync(PhotoItem oldItem, string newPath)
+    {
+        var updated = PhotoItem.FromFile(newPath);
+        updated.Width = oldItem.Width;
+        updated.Height = oldItem.Height;
+        updated.Error = oldItem.Error;
+        updated.IsFavorite = _favorites.Contains(newPath);
+        updated.DisplayPath = _favoritesView || _folder == null ? newPath : Path.GetRelativePath(_folder, newPath);
+
+        if (Wall.Images.Get(oldItem.Path) is { } thumb)
+        {
+            Wall.Images.Remove(oldItem.Path);
+            Wall.Images.Put(newPath, thumb);
+        }
+        _previews.Remove(oldItem);
+
+        int allIndex = _all.FindIndex(p => p.Path.Equals(oldItem.Path, StringComparison.OrdinalIgnoreCase));
+        if (allIndex >= 0) _all[allIndex] = updated;
+        else _all.Add(updated);
+
+        _visible = GalleryPresentation.Query(_all, SearchBox.Text, SortBox.SelectedIndex, _sortDescending, FormatBox.SelectedIndex);
+        Wall.Items = _visible;
+        int newIndex = _visible.FindIndex(p => p.Path.Equals(newPath, StringComparison.OrdinalIgnoreCase));
+
+        if (Preview.Visibility == Visibility.Visible && _clipboardImage == null)
+        {
+            if (newIndex < 0) { BackToGallery(); return Task.CompletedTask; }
+            _previewIndex = newIndex;
+            PreviewName.Text = updated.Name;
+            PreviewName.ToolTip = updated.Path;
+            PreviewCount.Text = $"{newIndex + 1} / {_visible.Count}";
+            UpdateFavoriteButton(updated);
+            UpdateInfoPanel(updated);
+            Wall.Select(newIndex);
+            ScheduleNeighbors(newIndex, _previewVersion);
+            UpdateStatus();
+            return Task.CompletedTask;
+        }
+
+        Reflow();
+        Wall.Select(newIndex);
+        RequestThumbnails();
+        UpdateStatus();
+        return Task.CompletedTask;
+    }
+    private async Task<(bool Changed, string? Target)> MutatePhotoAsync(PhotoItem item, string pending, Func<Task<string?>> operation, bool relocateFavorite, string done, bool reloadOnSuccess = true)
+    {
+        if (_fileOperationBusy || _isLoading) return (false, null);
         _fileOperationBusy = true; _detailCts.Cancel(); _neighborCts.Cancel(); _thumbCts.Cancel();
         ShowToast(pending); string? selected = item.Path; bool changed = false;
         try
         {
-            var target = await operation(); changed = true;
+            var target = await operation(); changed = true; selected = target;
             if (relocateFavorite)
             {
-                selected = target;
                 try { if (target == null) _favorites.Remove(item.Path); else _favorites.Relocate(item.Path, target); }
                 catch (Exception ex) { MessageBox.Show(this, "文件操作已完成，但收藏路径未保存。\n\n" + ex.Message, "清览", MessageBoxButton.OK, MessageBoxImage.Information); }
             }
@@ -246,17 +380,206 @@ public partial class MainWindow
         catch (OperationCanceledException) { ShowToast("已取消文件操作"); }
         catch (Exception ex) { MessageBox.Show(this, "文件操作没有完成。\n\n" + ex.Message, "清览", MessageBoxButton.OK, MessageBoxImage.Information); }
         finally { _fileOperationBusy = false; UpdateLibraryNavigation(); }
-        if (changed || !File.Exists(item.Path)) await ReloadLibraryAsync(selected);
-        else { RequestThumbnails(); if (Preview.Visibility == Visibility.Visible) UpdateFavoriteButton(item); }
+        if (changed && reloadOnSuccess) await ReloadLibraryAsync(selected);
+        else if (!changed && !File.Exists(item.Path)) await RemovePhotoInPlaceAsync(item);
+        else if (!changed) { RequestThumbnails(); if (Preview.Visibility == Visibility.Visible) UpdateFavoriteButton(item); }
+        return (changed, selected);
+    }
+    private async Task CopyPhotoImageAsync(PhotoItem? item)
+    {
+        if (_closed) return;
+        try
+        {
+            System.Windows.Media.Imaging.BitmapSource? source = null;
+            int rotation = 0;
+            if (_clipboardImage != null && Preview.Visibility == Visibility.Visible)
+            {
+                source = ZoomView.CurrentImage ?? _clipboardImage;
+                rotation = ZoomView.Rotation;
+            }
+            else if (item != null)
+            {
+                if (Preview.Visibility == Visibility.Visible && CurrentPhoto?.Path.Equals(item.Path, StringComparison.OrdinalIgnoreCase) == true && ZoomView.CurrentImage != null)
+                {
+                    source = ZoomView.CurrentImage;
+                    rotation = ZoomView.Rotation;
+                }
+                else
+                {
+                    ShowToast("正在准备图像画面…");
+                    var frame = await _previews.LoadAsync(item, CancellationToken.None, 2560);
+                    source = frame.Bitmap;
+                }
+            }
+            if (source == null) { ShowToast("当前没有可复制的图像画面。"); return; }
+
+            if (rotation % 360 != 0)
+            {
+                var rotated = new System.Windows.Media.Imaging.TransformedBitmap(source, new RotateTransform(rotation));
+                rotated.Freeze();
+                source = rotated;
+            }
+
+            var bgra = source.Format == PixelFormats.Bgra32
+                ? source
+                : new System.Windows.Media.Imaging.FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+            if (!bgra.IsFrozen) bgra.Freeze();
+
+            using var pngStream = new MemoryStream();
+            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bgra));
+            encoder.Save(pngStream);
+            pngStream.Position = 0;
+
+            var data = new DataObject();
+            data.SetImage(bgra);
+            data.SetData("PNG", pngStream, false);
+            Clipboard.SetDataObject(data, true);
+            ShowToast("已复制图像画面，可直接粘贴到聊天或文档。");
+        }
+        catch (ExternalException) { ShowToast("剪贴板正在使用，请稍后重试。"); }
+        catch (Exception ex) { ShowToast("无法复制图像画面：" + ex.Message); }
+    }
+    private async Task PasteFromClipboardAsync()
+    {
+        if (_closed || _fileOperationBusy || _isLoading) return;
+        try
+        {
+            if (Clipboard.ContainsFileDropList())
+            {
+                var files = Clipboard.GetFileDropList();
+                foreach (string? entry in files)
+                {
+                    if (!string.IsNullOrWhiteSpace(entry) && (File.Exists(entry) || Directory.Exists(entry)))
+                    {
+                        await OpenPathAsync(entry);
+                        return;
+                    }
+                }
+            }
+
+            System.Windows.Media.Imaging.BitmapSource? bitmap = ReadClipboardBitmap();
+            if (bitmap != null)
+            {
+                OpenClipboardPreview(bitmap);
+                return;
+            }
+
+            if (Clipboard.ContainsText())
+            {
+                string candidate = Clipboard.GetText().Trim().Trim('"');
+                if (!string.IsNullOrWhiteSpace(candidate) && (File.Exists(candidate) || Directory.Exists(candidate)))
+                {
+                    await OpenPathAsync(candidate);
+                    return;
+                }
+            }
+
+            ShowToast("剪贴板中没有可查看的图片或路径。");
+        }
+        catch (ExternalException) { ShowToast("剪贴板正在使用，请稍后重试。"); }
+        catch (Exception ex) { ShowToast("无法读取剪贴板：" + ex.Message); }
+    }
+    private static System.Windows.Media.Imaging.BitmapSource? ReadClipboardBitmap()
+    {
+        if (Clipboard.GetData("PNG") is Stream pngStream)
+        {
+            try
+            {
+                pngStream.Position = 0;
+                var frame = System.Windows.Media.Imaging.BitmapFrame.Create(pngStream, System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                var converted = new System.Windows.Media.Imaging.FormatConvertedBitmap(frame, PixelFormats.Pbgra32, null, 0);
+                converted.Freeze();
+                return converted;
+            }
+            catch { }
+        }
+        if (Clipboard.ContainsImage())
+        {
+            var image = Clipboard.GetImage();
+            if (image != null)
+            {
+                var converted = new System.Windows.Media.Imaging.FormatConvertedBitmap(image, PixelFormats.Pbgra32, null, 0);
+                converted.Freeze();
+                return converted;
+            }
+        }
+        return null;
+    }
+    private void OpenClipboardPreview(System.Windows.Media.Imaging.BitmapSource bitmap)
+    {
+        StopAnimation();
+        _detailTimer.Stop(); _detailCts.Cancel(); _neighborCts.Cancel(); _previewCts.Cancel(); _exifCts.Cancel();
+        _thumbCts.Cancel();
+        ++_previewVersion;
+        _clipboardImage = bitmap;
+        Preview.Visibility = Visibility.Visible;
+        PreviewName.Text = "剪贴板图片";
+        PreviewName.ToolTip = "来自系统剪贴板的临时图像（Ctrl+S 可保存为 PNG）";
+        PreviewDetail.Text = $"{bitmap.PixelWidth:N0} × {bitmap.PixelHeight:N0}  ·  剪贴板";
+        PreviewCount.Text = "剪贴板";
+        PreviewNotice.Text = "";
+        PreviewLoadingHint.Visibility = Visibility.Collapsed;
+        FavoriteLabel.Text = "收藏";
+        FavoriteButton.Foreground = Brushes.White;
+        FavoriteGlyph.Fill = Brushes.Transparent;
+        FavoriteButton.IsEnabled = false;
+        UpdateClipboardInfoPanel(bitmap);
+        SyncFullScreenPreviewChrome();
+        Preview.UpdateLayout();
+        bool hasAlpha = PreviewService.DetectTransparency(bitmap);
+        ZoomView.SetImage(bitmap, bitmap.PixelWidth, bitmap.PixelHeight, hasAlpha);
+        ZoomView.Focus();
+        ShowToast("已打开剪贴板图片，Ctrl+S 可保存。");
+    }
+    private void SaveClipboardImage()
+    {
+        if (_clipboardImage == null) return;
+        var source = ZoomView.CurrentImage ?? _clipboardImage;
+        if (ZoomView.Rotation % 360 != 0)
+        {
+            var rotated = new System.Windows.Media.Imaging.TransformedBitmap(source, new RotateTransform(ZoomView.Rotation));
+            rotated.Freeze();
+            source = rotated;
+        }
+        var dialog = new SaveFileDialog
+        {
+            Title = "保存剪贴板图片",
+            Filter = "PNG 图片|*.png",
+            DefaultExt = ".png",
+            FileName = $"剪贴板图片-{DateTime.Now:yyyyMMdd-HHmmss}.png"
+        };
+        if (_folder != null && Directory.Exists(_folder)) dialog.InitialDirectory = _folder;
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            using var stream = File.Create(dialog.FileName);
+            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(source));
+            encoder.Save(stream);
+            ShowToast("已保存图片：" + Path.GetFileName(dialog.FileName));
+        }
+        catch (Exception ex) { ShowToast("保存失败：" + ex.Message); }
     }
     private async Task<bool> HandleLibraryShortcutAsync(KeyEventArgs e)
     {
         if (IsPresentationInput(e.OriginalSource as DependencyObject) || _fileOperationBusy || _isLoading) return false;
+        if (Preview.Visibility == Visibility.Visible && _clipboardImage != null)
+        {
+            if (e.Key == Key.C && (Keyboard.Modifiers == ModifierKeys.Control || Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Alt)))
+            { await CopyPhotoImageAsync(null); return true; }
+            if (e.Key == Key.I && Keyboard.Modifiers == ModifierKeys.None)
+            { ToggleInfoPanel(); return true; }
+            if (e.Key == Key.Apps || (e.Key == Key.F10 && Keyboard.Modifiers == ModifierKeys.Shift))
+            { OpenClipboardMenu(ZoomView); return true; }
+            return false;
+        }
         bool viewing = Preview.Visibility == Visibility.Visible || Wall.IsKeyboardFocusWithin;
         if (!viewing || CurrentPhoto is not { } item) return false;
         if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.None) { await ToggleFavoriteAsync(item); return true; }
         if (e.Key == Key.F2 && Keyboard.Modifiers == ModifierKeys.None) { await RenamePhotoAsync(item); return true; }
         if (e.Key == Key.Delete && Keyboard.Modifiers == ModifierKeys.None) { await RecyclePhotoAsync(item); return true; }
+        if (e.Key == Key.C && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Alt)) { await CopyPhotoImageAsync(item); return true; }
         if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control) { CopyPhoto(item, false); return true; }
         if (e.Key == Key.C && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)) { CopyPhoto(item, true); return true; }
         if ((e.Key == Key.System && e.SystemKey == Key.Return && Keyboard.Modifiers == ModifierKeys.Alt)) { if (Preview.Visibility == Visibility.Visible) ToggleInfoPanel(); else ShowPhotoInfo(item); return true; }

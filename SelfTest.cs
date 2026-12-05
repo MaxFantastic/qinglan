@@ -97,7 +97,7 @@ public static class SelfTest
         var names = new[] { "10.jpg", "2.jpg", "1.jpg" }.OrderBy(n => n, NaturalSort.Instance).ToArray();
         bool sortPassed = names.SequenceEqual(new[] { "1.jpg", "2.jpg", "10.jpg" });
         results.Add(new { test = "natural-sort", passed = sortPassed }); allPassed &= sortPassed;
-        File.WriteAllText(Path.Combine(folder, "test-report.json"), JsonSerializer.Serialize(new { allPassed, version = "0.5.1", tests = results }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(folder, "test-report.json"), JsonSerializer.Serialize(new { allPassed, version = "0.6.0", tests = results }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
 }

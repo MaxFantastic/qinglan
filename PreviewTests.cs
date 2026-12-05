@@ -36,7 +36,7 @@ public static class PreviewTests
                 oldTotalMs = beforeMs, newTotalMs = afterMs, residentLookupMs = cachedMs, frame.Decoder });
         }
         static double Median(List<double> values) => values.Order().ElementAt(values.Count / 2);
-        var report = new { version = "0.5.1", samples = items.Length,
+        var report = new { version = "0.6.0", samples = items.Length,
             method = "同机顺序测试；旧版链路使用空应用磁盘缓存，新版使用空大图内存缓存。包含解码完成与像素准备，不包含屏幕呈现；操作系统文件缓存可能已热。首个样本包含各自管线初始化。",
             oldMedianMs = Median(oldTimes), newMedianMs = Median(newTimes), residentMedianMs = Median(hitTimes), images = rows };
         File.WriteAllText(Path.Combine(output, "preview-benchmark.json"), JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
@@ -80,6 +80,9 @@ public static class PreviewTests
         Check("deduplicate-concurrent-requests", frames.All(f => ReferenceEquals(f, frames[0])));
         byte[] alpha = Pixel(frames[0].Bitmap, .5, .5);
         Check("transparent-png-premultiplied", alpha[3] is >= 126 and <= 130 && alpha[2] is >= 118 and <= 122);
+        Check("transparent-png-detects-alpha", frames[0].HasAlpha);
+        var opaqueFrame = await previews.LoadAsync(PhotoItem.FromFile(Path.Combine(folder, "方向 1.jpg")));
+        Check("opaque-jpg-reports-no-alpha", !opaqueFrame.HasAlpha);
         Check("resident-cache-hit", ReferenceEquals(frames[0], previews.TryGet(pngItem)));
         using (var unlocked = new FileStream(transparent, FileMode.Open, FileAccess.Read, FileShare.None)) Check("native-source-file-unlocked", unlocked.Length > 0);
         using (var smallCache = new PreviewService(70_000))
@@ -112,6 +115,7 @@ public static class PreviewTests
         long sharpBytes = (long)sharp.Bitmap.PixelWidth * sharp.Bitmap.PixelHeight * 4;
         Check("zoom-loads-more-detail-without-retaining-duplicate-resolution", sharp.Bitmap.PixelWidth == 3200 && previews.CachedBytes == beforeSharpening - oldBytes + sharpBytes);
         Check("lower-resolution-request-reuses-the-sharper-frame", ReferenceEquals(sharp, await previews.LoadAsync(bigItem, size: 960)));
+        previews.Remove(bigItem); Check("single-item-remove-evicts-target-only", previews.TryGet(bigItem, 0) == null && previews.TryGet(pngItem, 0) != null);
         previews.Clear(); Check("return-to-gallery-can-release-preview-cache", previews.CachedBytes == 0 && previews.TryGet(bigItem, 0) == null);
         using (var work = new PreviewService())
         using (var cancelDecode = new CancellationTokenSource(1))
@@ -155,7 +159,7 @@ public static class PreviewTests
         Check("uncached-square-preview-fits", squareFits && uiError == null);
         Check("direct-open-without-a-gallery-origin-has-no-pop-animation", noNavigationPop && uiError == null);
         Check("detail-upgrade-does-not-start-an-open-animation", upgradeDoesNotOpen && uiError == null);
-        File.WriteAllText(Path.Combine(folder, "preview-test-report.json"), JsonSerializer.Serialize(new { version = "0.5.1", allPassed, tests = results, uiError = uiError?.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(Path.Combine(folder, "preview-test-report.json"), JsonSerializer.Serialize(new { version = "0.6.0", allPassed, tests = results, uiError = uiError?.ToString() }, new JsonSerializerOptions { WriteIndented = true }));
         return allPassed ? 0 : 1;
     }
     private static byte[] Pixel(BitmapSource source, double x, double y)

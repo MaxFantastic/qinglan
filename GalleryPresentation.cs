@@ -30,6 +30,8 @@ public static class GalleryPresentation
         if (bounds.Height >= viewport || bounds.Top < offset) return Math.Max(0, bounds.Top);
         return bounds.Bottom > offset + viewport ? Math.Max(0, bounds.Bottom - viewport) : Math.Max(0, offset);
     }
+    public static int NextIndexAfterRemoval(int removedIndex, int remainingCount) =>
+        remainingCount <= 0 ? -1 : Math.Clamp(removedIndex, 0, remainingCount - 1);
     public static string Bytes(long value)
     {
         string[] units = ["B", "KB", "MB", "GB", "TB"]; double size = Math.Max(0, value); int unit = 0;
